@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -459,6 +460,21 @@ def _log_command(line: str) -> None:
         pass
 
 
+def _push_demo_log(text: str) -> None:
+    """시연 로그에 아두이노 명령·응답을 같이 남긴다."""
+    url = os.environ.get("MQTT_DEMO_URL", "http://127.0.0.1:5175/api/mqtt/demo-scent")
+    body = json.dumps({"note": text, "kind": "arduino"}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+
+    def send() -> None:
+        try:
+            urllib.request.urlopen(req, timeout=1).read()
+        except Exception:
+            pass
+
+    threading.Thread(target=send, name="arduino-demo-log", daemon=True).start()
+
+
 def _write_line(port, line: str) -> list[str]:
     text = line.strip()
     port.write(f"{text}\n".encode("utf-8"))
@@ -467,6 +483,9 @@ def _write_line(port, line: str) -> list[str]:
     # air_control 2.1 은 청정기 버튼(2.5초)을 누르는 동안에도 바로 답한다 → 길게 기다리지 않는다
     replies = _read_replies(port, 1.0)
     _log_command(f"→ {text}  ← {replies}")
+    shown = [line for line in replies if not str(line).startswith("입력값")] or replies
+    answer = " / ".join(shown) if shown else "응답 없음"
+    _push_demo_log(f"아두이노 {text} → {answer}")
     return replies
 
 

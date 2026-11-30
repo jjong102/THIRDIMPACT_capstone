@@ -1,6 +1,6 @@
 import { mockRobotData } from "../data/mockData";
 import { clampTargetPercent } from "./fragranceIntensity";
-import { blendForFragrance, scentDisplayName } from "../data/scentRecipes";
+import { blendForFragrance, scentDisplayName, scentIdFromText } from "../data/scentRecipes";
 
 export const WARDS_STORAGE_KEY = "air-scent-wards";
 export const WARD_SCENTS_STORAGE_KEY = "air-scent-ward-scents";
@@ -112,6 +112,40 @@ export function loadWardScents() {
   }
 }
 
+/** 서버·화면이 같은 향으로 비교하도록 향 이름과 세기만 남긴다. */
+export function normalizeWardScents(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [id, item] of Object.entries(raw)) {
+    const wardId = String(id || "").trim();
+    if (!wardId || !item || typeof item !== "object") continue;
+    if (item.unset) {
+      out[wardId] = { unset: true };
+      continue;
+    }
+    const fragrance = scentIdFromText(item.fragrance);
+    if (!fragrance) continue;
+    out[wardId] = {
+      fragrance,
+      level: clampTargetPercent(item.level),
+    };
+  }
+  return out;
+}
+
+export function wardScentsFingerprint(scents) {
+  const normalized = normalizeWardScents(scents);
+  return JSON.stringify(
+    Object.keys(normalized)
+      .sort()
+      .map((id) => [id, normalized[id]])
+  );
+}
+
+export function sameWardScents(a, b) {
+  return wardScentsFingerprint(a) === wardScentsFingerprint(b);
+}
+
 export function saveWardScents(scents) {
   localStorage.setItem(WARD_SCENTS_STORAGE_KEY, JSON.stringify(scents));
   try {
@@ -191,6 +225,22 @@ export function getWardScent(scents, wardId) {
     level: clampTargetPercent(saved.level ?? mockRobotData.fragranceLevel),
     blend: blendForFragrance(fragrance),
   };
+}
+
+/** 핀 오른쪽 이름표. 와드 id가 달라도 저장된 향이 하나면 그 향을 보여 준다. */
+export function wardScentForLabel(scents, wardId) {
+  if (!wardId) return null;
+  const saved = scents?.[wardId];
+  if (saved?.unset) return null;
+  if (saved?.fragrance) return getWardScent(scents, wardId);
+  const entries = Object.entries(scents || {}).filter(
+    ([, item]) => item && typeof item === "object" && !item.unset && item.fragrance
+  );
+  if (entries.length === 1) {
+    return getWardScent({ [wardId]: entries[0][1] }, wardId);
+  }
+  if (!saved) return getWardScent(scents, wardId);
+  return null;
 }
 
 export function summarizeBlend(blend) {

@@ -10,6 +10,7 @@ import {
   yawFromRobotToMapPercent,
 } from "../services/gdmMap";
 import { fetchMoveUi, putMoveUi } from "../services/moveUi";
+import { loadWardScents, normalizeWardScents } from "../utils/wardStorage";
 import { beginOdorTrip, clearOdorTrip } from "../utils/odorTrip";
 import {
   captureScentReturnPose,
@@ -45,7 +46,6 @@ function sameNav(a, b) {
 }
 
 export function missionBlockReason(navUi) {
-  if (navUi?.manualControl) return "조이스틱 수동 조작 중입니다";
   if (navUi?.missionReady === false) return "주행 준비가 끝나지 않았습니다";
   if (isNotLocalized(navUi?.locStatus)) return "위치 추정이 필요합니다";
   return "";
@@ -188,6 +188,7 @@ export default function useScentMissionNav({ onSelectWard } = {}) {
           y: world.y,
           yaw,
           frame_id: "map",
+          mission: "scent",
         });
         await putMoveUi({
           selectedId: ward.id,
@@ -259,6 +260,7 @@ export default function useScentMissionNav({ onSelectWard } = {}) {
           y: world.y,
           yaw,
           frame_id: "map",
+          mission: odor ? "odor" : scent ? "scent" : undefined,
         });
         await putMoveUi({
           selectedId: ward.id,
@@ -267,6 +269,7 @@ export default function useScentMissionNav({ onSelectWard } = {}) {
           isNavigating: true,
           scentMission: Boolean(scent),
           mode: "select",
+          wardScents: normalizeWardScents(loadWardScents()),
           ...(odor ? { sprayFirst: false, sprayChannel: null } : {}),
         });
         onSelectWard?.(ward.id);

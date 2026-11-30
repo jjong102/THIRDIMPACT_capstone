@@ -2,7 +2,7 @@ import { Check, Map, RefreshCw } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { ROBOT_MAP_EVENT } from "../hooks/useActiveRobotMap";
-import { screenDragToCenterDelta, viewPanPixels } from "../services/gdmMap";
+import { fetchPatrolZones, screenDragToCenterDelta, viewPanPixels } from "../services/gdmMap";
 import {
   commitMapCenter,
   commitMapRotation,
@@ -14,9 +14,12 @@ import {
   MAP_ZOOM_DEFAULT,
   MAP_ZOOM_MAX,
   MAP_ZOOM_MIN,
+  snapRotationToBoundary,
   stageMapCenter,
   stageMapRotation,
   stageMapZoom,
+  stepBoundaryRotation,
+  uprightBoundaryRotation,
 } from "../services/mapRotation";
 import {
   fetchRobotMaps,
@@ -45,6 +48,13 @@ function formatSigned(value) {
   return `${rounded > 0 ? "+" : ""}${rounded}`;
 }
 
+function formatRotation(value) {
+  const rounded = Math.round(Number(value) * 10) / 10;
+  if (!Number.isFinite(rounded) || rounded === 0) return "0";
+  const text = rounded.toFixed(1).replace(/\.0$/, "");
+  return `${rounded > 0 ? "+" : ""}${text}`;
+}
+
 function formatOrigin(origin) {
   if (!Array.isArray(origin) || origin.length < 2) return "";
   const x = Number(origin[0]);
@@ -63,6 +73,8 @@ export default function MapSettingsPanel() {
   const [focus, setFocus] = useState(null);
   const [saving, setSaving] = useState(false);
   const [rotation, setRotation] = useState(0);
+  const [boundaryYaw, setBoundaryYaw] = useState(0);
+  const [boundaryState, setBoundaryState] = useState("loading");
   const [zoom, setZoom] = useState(MAP_ZOOM_DEFAULT);
   const [center, setCenter] = useState({ x: MAP_CENTER_DEFAULT, y: MAP_CENTER_DEFAULT });
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -139,6 +151,30 @@ export default function MapSettingsPanel() {
     };
   }, [rotation, zoom, center.x, center.y, focused?.name, focused?.updatedAt]);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetchPatrolZones()
+      .then((zones) => {
+        if (cancelled) return;
+        const yaw = Array.isArray(zones?.boundary) ? Number(zones.boundary[2]) : NaN;
+        if (Number.isFinite(yaw)) {
+          setBoundaryYaw(yaw);
+          setBoundaryState("ready");
+        } else {
+          setBoundaryYaw(0);
+          setBoundaryState("missing");
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBoundaryYaw(0);
+        setBoundaryState("missing");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => () => window.clearTimeout(saveTimer.current), []);
 
   const flushViewSave = () => {
@@ -186,23 +222,50 @@ export default function MapSettingsPanel() {
     saveTimer.current = window.setTimeout(() => flushViewSave(), 280);
   };
 
-  const applyRotation = (value) => {
+  const applyRotation = (value, view = null) => {
     if (!focused?.name) return;
     const name = focused.name;
-    const { degrees, epoch } = stageMapRotation(name, value);
-    const zoomEpoch = stageMapZoom(name, zoom).epoch;
-    const centerEpoch = stageMapCenter(name, center.x, center.y).epoch;
+    const zoomValue = view?.zoom ?? zoom;
+    const centerValue = view?.center ?? center;
+    const snapped = snapRotationToBoundary(value, boundaryYaw);
+    const { degrees, epoch } = stageMapRotation(name, snapped);
+    const zoomEpoch = stageMapZoom(name, zoomValue).epoch;
+    const centerEpoch = stageMapCenter(name, centerValue.x, centerValue.y).epoch;
     setRotation(degrees);
+    setZoom(zoomValue);
+    setCenter(centerValue);
     setMaps((prev) =>
       prev.map((item) =>
         item.name === name
-          ? { ...item, rotation: degrees, zoom, centerX: center.x, centerY: center.y }
+          ? { ...item, rotation: degrees, zoom: zoomValue, centerX: centerValue.x, centerY: centerValue.y }
           : item,
       ),
     );
     setError("");
-    scheduleViewSave(name, degrees, zoom, center.x, center.y, epoch, zoomEpoch, centerEpoch);
+    scheduleViewSave(
+      name,
+      degrees,
+      zoomValue,
+      centerValue.x,
+      centerValue.y,
+      epoch,
+      zoomEpoch,
+      centerEpoch,
+    );
   };
+
+  useEffect(() => {
+    if (!focused?.name || boundaryState !== "ready") return;
+    const raw = displayedRotation(focused.name, focused.rotation);
+    const snapped = snapRotationToBoundary(raw, boundaryYaw);
+    if (snapped === raw) return;
+    applyRotation(snapped, {
+      zoom: displayedZoom(focused.name, focused.zoom),
+      center: displayedCenter(focused.name, focused.centerX, focused.centerY),
+    });
+    // 한계 구역을 읽은 뒤에만, 90도 칸 밖의 저장 각도를 그 칸으로 붙인다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focused?.name, focused?.rotation, boundaryYaw, boundaryState]);
 
   const applyZoom = (value) => {
     if (!focused?.name) return;
@@ -301,7 +364,7 @@ export default function MapSettingsPanel() {
           <p className="more-air-status-label">주행 맵</p>
           <h1>{focused?.name ?? "맵"}</h1>
           <p className="more-air-status-desc">
-            보조선에 벽이 맞도록 돌리고, 100%를 기준으로 확대하거나 지도를 끌어 중심을 맞춥니다. 홈 화면에 바로 적용되고, 주행 젯슨에는 원래 맵 좌표로 보정해 전송합니다.
+            한계 구역은 직사각형이라, 그 변이 화면 가로·세로가 되는 각도에서 90도씩만 돌립니다. 100%를 기준으로 확대하거나 지도를 끌어 중심을 맞춥니다. 홈 화면에 바로 적용되고, 주행 젯슨에는 원래 맵 좌표로 보정해 전송합니다.
           </p>
         </div>
         <button
@@ -347,7 +410,7 @@ export default function MapSettingsPanel() {
               focused.width && focused.height ? `${focused.width}×${focused.height}` : "",
               typeof focused.resolution === "number" ? `${focused.resolution} m` : "",
               formatOrigin(focused.origin),
-              `${rotation > 0 ? "+" : ""}${rotation}°`,
+              `${formatRotation(rotation)}°`,
               `${zoom}%`,
               `중심 ${formatSigned(center.x - 50)}, ${formatSigned(center.y - 50)}`,
               formatWhen(focused.updatedAt),
@@ -363,37 +426,39 @@ export default function MapSettingsPanel() {
       {focused?.pgm ? (
         <div className="more-map-rotate">
           <div className="more-map-rotate-head">
-            <span>라인 맞추기</span>
-            <strong>{rotation > 0 ? `+${rotation}` : rotation}°</strong>
+            <span>한계 구역 기준</span>
+            <strong>{formatRotation(rotation)}°</strong>
           </div>
-          <div className="more-map-rotate-row">
-            <button type="button" onClick={() => applyRotation(rotation - 90)} aria-label="반시계 90도">
+          <div className="more-map-rotate-row is-quarter">
+            <button
+              type="button"
+              onClick={() => applyRotation(stepBoundaryRotation(rotation, boundaryYaw, -90))}
+              aria-label="반시계 90도"
+              disabled={boundaryState === "loading"}
+            >
               -90°
             </button>
-            <button type="button" onClick={() => applyRotation(rotation - 1)} aria-label="반시계 1도">
-              -1°
-            </button>
-            <input
-              type="range"
-              min={-180}
-              max={180}
-              step={1}
-              value={rotation}
-              aria-label="맵 회전 각도"
-              onChange={(event) => applyRotation(Number(event.target.value))}
-            />
-            <button type="button" onClick={() => applyRotation(rotation + 1)} aria-label="시계 1도">
-              +1°
-            </button>
-            <button type="button" onClick={() => applyRotation(rotation + 90)} aria-label="시계 90도">
+            <button
+              type="button"
+              onClick={() => applyRotation(stepBoundaryRotation(rotation, boundaryYaw, 90))}
+              aria-label="시계 90도"
+              disabled={boundaryState === "loading"}
+            >
               +90°
             </button>
           </div>
+          <p className="more-map-center-hint">
+            {boundaryState === "loading"
+              ? "한계 구역을 읽는 중입니다."
+              : boundaryState === "missing"
+                ? "한계 구역이 없어 맵 축 기준 90도만 돌아갑니다."
+                : "한계 구역의 변이 화면 가로·세로에 맞는 각도만 돌아갑니다."}
+          </p>
           <button
             type="button"
             className="more-map-rotate-reset"
-            onClick={() => applyRotation(0)}
-            disabled={rotation === 0}
+            onClick={() => applyRotation(uprightBoundaryRotation(boundaryYaw))}
+            disabled={boundaryState === "loading" || rotation === uprightBoundaryRotation(boundaryYaw)}
           >
             회전 초기화
           </button>

@@ -12,7 +12,7 @@ import {
   poseToMapPercent,
   roomsToWards,
 } from "../services/gdmMap";
-import { getScentVisual, readingForWard, isKitchenWard, applyWardJudgment } from "../utils/scentVisual";
+import { getScentVisual, readingForWard, isKitchenWard, applyWardJudgment, priorityWardJudgment } from "../utils/scentVisual";
 import useWardJudgment from "../hooks/useWardJudgment";
 import { wardDisplayName } from "../utils/wardStorage";
 import MapZoneOverlay from "./MapZoneOverlay";
@@ -197,7 +197,7 @@ function GdmSlamMap({
       });
     }
 
-    return applyWardJudgment(map, wards, wardJudgment);
+    return applyWardJudgment(map, wards, priorityWardJudgment(wardJudgment, mqttAirQuality));
   }, [wards, mqttAirQuality, fallbackReading, wardJudgment]);
 
   return (
@@ -270,6 +270,16 @@ function GdmSlamMap({
                 </clipPath>
               );
             })}
+            <filter
+              id="home-room-scent-feather"
+              x="-40%"
+              y="-40%"
+              width="180%"
+              height="180%"
+              colorInterpolationFilters="sRGB"
+            >
+              <feGaussianBlur in="SourceGraphic" stdDeviation="16" />
+            </filter>
             {wards.map((ward) => {
               const visual = wardVisuals[ward.id];
               if (
@@ -321,8 +331,8 @@ function GdmSlamMap({
               <polygon
                 key={`outline-${wardId ?? points}`}
                 points={points}
-                className={`slam-room-poly ${activeScent ? `scent-${visual.tone}` : ""}${clickableWard ? " clickable" : ""}`}
-                style={activeScent ? { stroke: visual.color } : undefined}
+                className={`slam-room-poly ${activeScent ? `scent-${visual.tone} is-soft` : ""}${clickableWard ? " clickable" : ""}`}
+                style={activeScent ? { stroke: "none", fill: "none" } : undefined}
                 onClick={
                   clickableWard
                     ? (event) => {
@@ -355,27 +365,52 @@ function GdmSlamMap({
             );
             const hasClip = roomPolys.some((room) => room.id === ward.id);
 
+            const clipPoly = roomPolys.find((room) => room.id === ward.id);
+            const clipPoints =
+              hasClip && Array.isArray(clipPoly?.polygon)
+                ? clipPoly.polygon
+                    .map(([x, y]) => {
+                      const point = mapPercentToContainer(x, y, mapLayout);
+                      return `${(point.x / 100) * mapLayout.containerW},${(point.y / 100) * mapLayout.containerH}`;
+                    })
+                    .join(" ")
+                : "";
             return (
-              <g
-                key={`scent-${ward.id}`}
-                clipPath={
-                  hasClip ? `url(#home-ward-clip-${ward.id})` : undefined
-                }
-              >
-                <circle
-                  className="slam-local-scent"
-                  cx={cx}
-                  cy={cy}
-                  r={radius * (visual.scale ?? 1)}
-                  fill={`url(#home-scent-grad-${ward.id})`}
-                />
-                <circle
-                  className="slam-local-scent-core"
-                  cx={cx}
-                  cy={cy}
-                  r={radius * 0.42 * (visual.scale ?? 1)}
-                  fill={visual.glow}
-                />
+              <g key={`scent-${ward.id}`}>
+                {clipPoints ? (
+                  <defs>
+                    <mask
+                      id={`home-scent-mask-${ward.id}`}
+                      maskUnits="userSpaceOnUse"
+                    >
+                      <g filter="url(#home-room-scent-feather)">
+                        <polygon points={clipPoints} fill="#ffffff" />
+                      </g>
+                    </mask>
+                  </defs>
+                ) : null}
+                <g
+                  mask={
+                    clipPoints
+                      ? `url(#home-scent-mask-${ward.id})`
+                      : undefined
+                  }
+                >
+                  <circle
+                    className="slam-local-scent"
+                    cx={cx}
+                    cy={cy}
+                    r={radius * (visual.scale ?? 1)}
+                    fill={`url(#home-scent-grad-${ward.id})`}
+                  />
+                  <circle
+                    className="slam-local-scent-core"
+                    cx={cx}
+                    cy={cy}
+                    r={radius * 0.42 * (visual.scale ?? 1)}
+                    fill={visual.glow}
+                  />
+                </g>
               </g>
             );
           })}

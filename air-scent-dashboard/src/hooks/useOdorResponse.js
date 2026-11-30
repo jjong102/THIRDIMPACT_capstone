@@ -32,6 +32,14 @@ function livingRoomReading(mqttAirQuality, living) {
   return readingForWard(mqttAirQuality?.rooms, living, fallback);
 }
 
+/** 식초 시연이 칠한 악취. 서버가 이미 출발하고 같은 안내를 읽었다. */
+function paintedOdor(mqttAirQuality, reading) {
+  if (reading?.demo && isOdorReading(reading)) return true;
+  if (!mqttAirQuality?.demoArmed && !mqttAirQuality?.demo) return false;
+  const label = String(mqttAirQuality?.demoLabel || mqttAirQuality?.label || "");
+  return /악취|odor|vinegar|식초/i.test(label);
+}
+
 export default function useOdorResponse({ mqttAirQuality, goToWard, ready = true }) {
   const busyRef = useRef(false);
   const movedRef = useRef(false);
@@ -51,6 +59,7 @@ export default function useOdorResponse({ mqttAirQuality, goToWard, ready = true
 
       const living = findLivingRoom(loadWards());
       const reading = livingRoomReading(mqttRef.current, living);
+      if (paintedOdor(mqttRef.current, reading)) return;
 
       if (!isOdorReading(reading)) {
         clearTicksRef.current += 1;

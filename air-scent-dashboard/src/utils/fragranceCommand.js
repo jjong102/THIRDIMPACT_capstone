@@ -43,11 +43,11 @@ export const MIST_NAMES = { mint: "MNT", lavender: "LVD", orange: "ORG" };
 export const MIST_OFF_COMMAND = "MIST OFF";
 
 /**
- * 켜진 채널 → 분무 명령 한 줄. 켜진 채널은 끊김 없이 계속 분무한다 (세기는 항상 최대).
- * mistScale 은 0 이하(목표 도달)일 때 끄는 데만 쓴다.
+ * 켜진 채널 → 분무 명령 한 줄. 켜진 채널은 끊김 없이 계속 분무한다.
+ * 퍼센트가 목표를 넘어도 여기서 끄지 않는다. 끄기는 도착 순서가 30초 뒤에 한 번 보낸다.
  */
-export function buildMistCommand({ fragranceOn, fragranceChannels, mistScale = 1 }) {
-  if (!fragranceOn || mistScale <= 0) return MIST_OFF_COMMAND;
+export function buildMistCommand({ fragranceOn, fragranceChannels }) {
+  if (!fragranceOn) return MIST_OFF_COMMAND;
   const active = MIST_CHANNELS.filter((id) => fragranceChannels?.[id] === true);
   if (active.length === 0) return MIST_OFF_COMMAND;
   if (active.length === MIST_CHANNELS.length) return "MIST ALL";

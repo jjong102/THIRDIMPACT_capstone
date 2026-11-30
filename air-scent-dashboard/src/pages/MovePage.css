@@ -573,25 +573,24 @@ body.map-expanded .robot-launch-pop {
 }
 
 .slam-zone-room {
-  fill: rgba(209, 250, 229, 0.45);
-  stroke: #86efac;
-  stroke-width: 2.75;
-  transition: fill 0.45s ease, stroke 0.45s ease;
+  fill: rgba(134, 239, 172, 0.42);
+  stroke: none;
+  transition: fill 0.45s ease;
 }
 
 .slam-zone-room.tone-mint {
-  fill: rgba(34, 197, 94, 0.3);
-  stroke: #16a34a;
+  fill: rgba(34, 197, 94, 0.34);
+  stroke: none;
 }
 
 .slam-zone-room.tone-lavender {
-  fill: rgba(139, 92, 246, 0.32);
-  stroke: #7c3aed;
+  fill: rgba(139, 92, 246, 0.34);
+  stroke: none;
 }
 
 .slam-zone-room.tone-orange {
-  fill: rgba(250, 204, 21, 0.42);
-  stroke: #ca8a04;
+  fill: rgba(250, 204, 21, 0.4);
+  stroke: none;
 }
 
 .slam-zone-tag,
@@ -661,9 +660,10 @@ body.map-expanded .robot-launch-pop {
 .slam-room-poly.scent-lavender,
 .slam-room-poly.scent-mint,
 .slam-room-poly.scent-fresh,
-.slam-room-poly.scent-other {
-  stroke-dasharray: none;
-  stroke-width: 2.25;
+.slam-room-poly.scent-other,
+.slam-room-poly.is-soft,
+.slam-room-poly.scent-odor {
+  stroke: none;
   fill: none;
 }
 
@@ -2145,12 +2145,6 @@ body.map-expanded .robot-launch-pop {
 /* 와드 판정 세기에 따라 오라 크기 (11/15) */
 .slam-ward-aura {
   transform: scale(var(--aura-scale, 1));
-}
-
-.slam-room-poly.scent-odor {
-  stroke-dasharray: none;
-  stroke-width: 2.25;
-  fill: none;
 }
 
 /* 지도 다듬기 (11/15) — 다듬은 사본이 준비되면 원본 이미지는 보이지만 않게 (위치·크기 계산은 원본 그대로) */

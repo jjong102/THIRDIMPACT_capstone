@@ -449,11 +449,13 @@ export function worldMetersToMapPercent(xM, yM, mapMeta, { clamp = true } = {}) 
   };
 }
 
-export async function sendNavGoal({ x, y, yaw = 0, frame_id = "map" }) {
+export async function sendNavGoal({ x, y, yaw = 0, frame_id = "map", mission } = {}) {
+  const body = { x, y, yaw, frame_id };
+  if (mission) body.mission = mission;
   const response = await fetch(`${API_BASE}/api/nav/goal`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ x, y, yaw, frame_id }),
+    body: JSON.stringify(body),
   });
 
   const payload = await response.json().catch(() => ({}));

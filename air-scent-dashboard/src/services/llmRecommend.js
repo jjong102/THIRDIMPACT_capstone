@@ -23,9 +23,6 @@ export async function fetchScentRecipes() {
 /**
  * @param {object} params
  * @param {{ currentMood: string, desiredState: string, scentPreference: string, intensityPreference: number }} params.userInput
- * @param {object} params.bme688
- * @param {object} params.mqtt
- * @param {string} [params.timePeriod]
  */
 export async function requestScentRecommendation(params) {
   const response = await fetch(`${LLM_BASE}/recommend`, {

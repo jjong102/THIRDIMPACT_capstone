@@ -23,6 +23,47 @@ export function normalizeMapRotation(value) {
   return deg;
 }
 
+/**
+ * 한계 구역 [x, y, yaw, w, h] 의 yaw(rad, 반시계)를 보기 회전(시계방향 °) 기준으로 바꾼다.
+ * 맵 이미지는 y가 뒤집혀 있고 CSS rotate 는 시계방향이라, 그 축의 화면 각은 -yaw + rotation 이다.
+ * 변이 가로가 되려면 rotation ≡ yaw°, 가로·세로가 되려면 rotation ≡ yaw° (90도 간격).
+ */
+export function boundaryYawDeg(yawRad) {
+  const yaw = Number(yawRad);
+  if (!Number.isFinite(yaw)) return 0;
+  return normalizeMapRotation((yaw * 180) / Math.PI);
+}
+
+/** 현재 각도를, 한계 구역 변이 화면 가로·세로가 되는 가장 가까운 90도 칸으로 붙인다. */
+export function snapRotationToBoundary(degrees, yawRad) {
+  const base = boundaryYawDeg(yawRad);
+  const delta = normalizeMapRotation(normalizeMapRotation(degrees) - base);
+  const snappedDelta = Math.round(delta / 90) * 90;
+  return normalizeMapRotation(base + snappedDelta);
+}
+
+/** 한계 구역 기준 칸에서 90도씩만 이동한다. step 은 ±90. */
+export function stepBoundaryRotation(degrees, yawRad, step) {
+  const snapped = snapRotationToBoundary(degrees, yawRad);
+  return normalizeMapRotation(snapped + step);
+}
+
+/** 한계 구역에 맞으면서 맵을 가장 적게 돌리는 각도. */
+export function uprightBoundaryRotation(yawRad) {
+  const base = boundaryYawDeg(yawRad);
+  let best = base;
+  let bestAbs = Math.abs(base);
+  for (let step = 1; step < 4; step += 1) {
+    const candidate = normalizeMapRotation(base + step * 90);
+    const abs = Math.abs(candidate);
+    if (abs < bestAbs) {
+      best = candidate;
+      bestAbs = abs;
+    }
+  }
+  return best;
+}
+
 function readAll() {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");

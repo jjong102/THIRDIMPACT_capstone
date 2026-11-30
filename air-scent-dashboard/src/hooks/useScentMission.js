@@ -340,6 +340,16 @@ export default function useScentMission({
           return;
         }
 
+        // 도착 후 30초 분무는 서버가 끝낸다. 화면 퍼센트가 목표를 넘었다고 여기서 끄지 않는다.
+        const serverPhase = String(ui?.arrivalSequence?.phase || "");
+        if (
+          !ui?.scentMission ||
+          (serverPhase && serverPhase !== "done" && serverPhase !== "stopped")
+        ) {
+          if (!ui?.scentMission) setPhaseSafe("idle");
+          return;
+        }
+
         let rooms = mqttRef.current?.rooms ?? {};
         try {
           const mqtt = await fetchMqttAirQuality();

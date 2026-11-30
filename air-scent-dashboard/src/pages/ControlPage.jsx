@@ -22,6 +22,7 @@ import {
   loadSelectedWardId,
   loadWardScents,
   persistWardScent,
+  sameWardScents,
   saveSelectedWardId,
   saveWardScents,
   wardDisplayName,
@@ -99,6 +100,15 @@ function ControlPage({
   useEffect(() => {
     saveWardScents(wardScents);
   }, [wardScents]);
+
+  useEffect(() => {
+    const refresh = () => {
+      const next = loadWardScents();
+      setWardScents((prev) => (sameWardScents(prev, next) ? prev : next));
+    };
+    window.addEventListener("air-scent-ward-scents-changed", refresh);
+    return () => window.removeEventListener("air-scent-ward-scents-changed", refresh);
+  }, []);
 
   const selectedWard = useMemo(
     () => wards.find((ward) => ward.id === selectedWardId) ?? null,

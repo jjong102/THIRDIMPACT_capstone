@@ -41,6 +41,7 @@ VOICE_CLIP_DIR = Path(__file__).resolve().parent.parent / "public" / "voice-clip
 VOICE_CLIP_EXT = {".wav", ".mp3", ".ogg", ".m4a"}
 _ODOR_LINES = (
     "거실에서 악취를 감지했습니다.",
+    "악취가 감지되었습니다.",
     "룸에서 악취가 탐지되었습니다. 룸으로 가서 공기청정 및 발향을 시작합니다.",
 )
 _recent_spoken_at: dict[str, float] = {}

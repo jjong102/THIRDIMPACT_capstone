@@ -157,6 +157,10 @@
   flex: 0 0 auto;
 }
 
+.more-map-rotate-row.is-quarter button {
+  flex: 1;
+}
+
 .more-map-rotate-row input[type="range"] {
   flex: 1;
   min-width: 0;

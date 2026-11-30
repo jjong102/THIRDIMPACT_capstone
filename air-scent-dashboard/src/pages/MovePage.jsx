@@ -19,7 +19,11 @@ import {
   MAX_WARDS,
   loadWards,
   loadWardScents,
+  normalizeWardScents,
+  sameWardScents,
   getWardScent,
+  wardScentForLabel,
+  saveWardScents,
   saveWards,
   wardDisplayName,
 } from "../utils/wardStorage";
@@ -45,9 +49,10 @@ import {
   orientedRectToMapPolygon,
 } from "../services/gdmMap";
 import { boundaryFitView } from "../utils/boundaryView";
-import { getScentVisual, readingForWard, isKitchenWard, applyWardJudgment } from "../utils/scentVisual";
+import { getScentVisual, readingForWard, isKitchenWard, applyWardJudgment, priorityWardJudgment } from "../utils/scentVisual";
 import useMoveUiSync from "../hooks/useMoveUiSync";
 import { fetchMoveUi, putMoveUi, stopSharedFragranceSpray } from "../services/moveUi";
+import { holdCurrentScent, releaseScentHold } from "../services/mqttAirQuality";
 import { announceMoveTo, announceOdorDepart, announceScentConfigured, announceScentMission } from "../utils/robotAnnounce";
 import AiRecommendPage from "./AiRecommendPage";
 import "../components/MapScentPopover.css";
@@ -240,12 +245,7 @@ const WARD_CHIP_STATE = {
 function isOdorDepart(mqttAirQuality, wardJudgment) {
   const state = String(wardJudgment?.state || "");
   const judgmentLabel = String(wardJudgment?.label || "");
-  if (
-    state === "MALODOR" ||
-    state === "UNKNOWN" ||
-    judgmentLabel === "Vinegar" ||
-    judgmentLabel === "Unknown"
-  ) {
+  if (state === "MALODOR" || judgmentLabel === "Vinegar") {
     return true;
   }
   const tone = String(mqttAirQuality?.tone || "");
@@ -255,8 +255,8 @@ function isOdorDepart(mqttAirQuality, wardJudgment) {
 
 /** 핀 위 현재 향기 글자색. 이름표(페퍼민트·라벤더·오렌지)와 같은 톤. */
 function liveChipTone(state, label) {
-  if (state === "MALODOR" || state === "UNKNOWN" || label === "Vinegar" || label === "Unknown") return "odor";
-  if (state === "CLEAN") return "fresh";
+  if (state === "MALODOR" || label === "Vinegar") return "odor";
+  if (state === "CLEAN" || state === "UNKNOWN" || state === "HOLD") return "fresh";
   if (label === "Peppermint") return "mint";
   if (label === "Lavender") return "lavender";
   if (label === "Orange") return "orange";
@@ -268,12 +268,20 @@ function liveChipTone(state, label) {
 function wardLiveChip(entry) {
   if (!entry) return null;
   const state = entry.state;
+  // 모르는 냄새는 악취로 쓰지 않고 무향으로 둔다.
   const name =
     state === "WARMUP"
       ? "예열"
-      : WARD_CHIP_LABEL[entry.label] || WARD_CHIP_STATE[state] || null;
+      : state === "UNKNOWN" || state === "HOLD"
+        ? "무향"
+        : WARD_CHIP_LABEL[entry.label] || WARD_CHIP_STATE[state] || null;
   const pct = Number(entry.strength_pct);
-  const showPct = state !== "WARMUP" && state !== "CLEAN" && Number.isFinite(pct);
+  const showPct =
+    state !== "WARMUP" &&
+    state !== "CLEAN" &&
+    state !== "UNKNOWN" &&
+    state !== "HOLD" &&
+    Number.isFinite(pct);
   const volts = Number(entry.batt_v);
   const batt = Number.isFinite(volts) && volts >= 0 ? (volts < WARD_BATT_LOW_V ? "low" : "ok") : null;
   if (!name && !batt) return null;
@@ -375,23 +383,23 @@ function colorStrength(amount) {
   return Math.pow(t, 1.55);
 }
 
-/** 냄새 없음은 연한 초록. 냄새가 있으면 초록과 섞지 않고 그 색만, 세기에 따라 진해진다. */
+/** 냄새 없음은 연한 초록. 냄새가 있으면 그 색만, 세기에 따라 진해진다. 테두리(박스)는 쓰지 않는다. */
 function paintRoom(visual) {
   const smell = ROOM_SMELL[visual?.tone];
   if (!smell) {
     return {
-      fill: hexAlpha(ROOM_BASE, 0.42),
-      stroke: ROOM_BASE_STROKE,
+      fill: hexAlpha(ROOM_BASE, 0.38),
+      stroke: "none",
       badgeColor: "#166534",
       badgeBg: hexAlpha("#f0fdf4", 0.96),
-      badgeBorder: hexAlpha(ROOM_BASE_STROKE, 0.8),
+      badgeBorder: hexAlpha(ROOM_BASE_STROKE, 0.55),
     };
   }
   const t = colorStrength(visualAmount(visual));
-  const tinted = mixHex("#f8fafc", smell.fill, 0.22 + 0.78 * t);
+  const tinted = mixHex("#f8fafc", smell.fill, 0.18 + 0.82 * t);
   return {
-    fill: hexAlpha(tinted, 0.12 + 0.74 * t),
-    stroke: mixHex("#e2e8f0", smell.stroke, 0.25 + 0.75 * t),
+    fill: hexAlpha(tinted, 0.16 + 0.7 * t),
+    stroke: "none",
     badgeColor: smell.stroke,
     badgeBg: hexAlpha(mixHex("#ffffff", smell.fill, 0.08 + 0.2 * t), 0.96),
     badgeBorder: hexAlpha(smell.stroke, 0.28 + 0.5 * t),
@@ -572,6 +580,28 @@ function MovePage({
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    const pull = async () => {
+      try {
+        const state = await fetchMoveUi();
+        if (cancelled) return;
+        const remote = normalizeWardScents(state?.wardScents);
+        if (Object.keys(remote).length === 0) return;
+        setWardScents((prev) => (sameWardScents(prev, remote) ? prev : remote));
+        if (!sameWardScents(remote, loadWardScents())) saveWardScents(remote);
+      } catch {
+        // 다음 조회에서 이름표를 다시 맞춘다
+      }
+    };
+    pull();
+    const timer = window.setInterval(pull, 500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   useMoveUiSync({
     wards,
     setWards,
@@ -697,8 +727,9 @@ function MovePage({
   }, []);
   const roomScent = useMemo(() => {
     const ward = wards.find((item) => !isKitchenWard(item)) ?? wards[0];
-    if (!ward || wardScents?.[ward.id]?.unset) return null;
-    const fragrance = getWardScent(wardScents, ward.id).fragrance;
+    const scent = wardScentForLabel(wardScents, ward?.id);
+    if (!scent) return null;
+    const fragrance = scent.fragrance;
     if (fragrance === "Lavender") return { tone: "lavender", label: "라벤더" };
     if (fragrance === "Orange") return { tone: "orange", label: "오렌지" };
     if (fragrance === "Mint") return { tone: "mint", label: "페퍼민트" };
@@ -958,8 +989,9 @@ function MovePage({
       : null;
 
   const wardJudgment = useWardJudgment();
+  const shownWardJudgment = priorityWardJudgment(wardJudgment, mqttAirQuality);
   const odorNowRef = useRef(false);
-  odorNowRef.current = isOdorDepart(mqttAirQuality, wardJudgment);
+  odorNowRef.current = isOdorDepart(mqttAirQuality, shownWardJudgment);
   const wardVisuals = useMemo(() => {
     const rooms = mqttAirQuality?.rooms ?? {};
     const map = {};
@@ -988,8 +1020,8 @@ function MovePage({
       });
     }
 
-    return applyWardJudgment(map, wards, wardJudgment);
-  }, [wards, mqttAirQuality, fallbackReading, wardJudgment]);
+    return applyWardJudgment(map, wards, shownWardJudgment);
+  }, [wards, mqttAirQuality, fallbackReading, shownWardJudgment]);
 
   const roomColor = useMemo(() => {
     const ward = wards.find((item) => !isKitchenWard(item)) ?? wards[0];
@@ -1448,16 +1480,47 @@ function MovePage({
       publishAtMapPercent("initial", pin.x, pin.y, "핀", Number(pin.yaw) || 0);
   }, [publishAtMapPercent]);
 
-  const startMove = (options = {}) => {
-    if (isMoving || isStopping || poseEstimating || manualControl) return;
-    if (locStatus === "not_localized" || missionReady === false) {
-      if (options.sprayFirst) {
-        setMoveStatus("위치 추정 후 와드로 가서 발향할 수 있습니다");
+  const startMove = async (options = {}) => {
+    const blockReason = (flags) => {
+      if (flags.isStopping) return "정지를 처리 중이라 룸으로 출발하지 못했습니다";
+      if (flags.poseEstimating) return "위치 지정 중이라 룸으로 출발하지 못했습니다";
+      if (flags.locStatus === "not_localized" || flags.missionReady === false) {
+        return "위치 추정 후 와드로 가서 발향할 수 있습니다";
       }
-      return;
+      if (flags.isMoving) return "이미 이동 중이라 출발을 보내지 못했습니다";
+      return "";
+    };
+    let blocked = blockReason({
+      isMoving,
+      isStopping,
+      poseEstimating,
+      manualControl,
+      locStatus,
+      missionReady,
+    });
+    if (blocked && options.sprayFirst) {
+      try {
+        const state = await fetchMoveUi();
+        if (state) {
+          blocked = blockReason({
+            isMoving: Boolean(state.isNavigating),
+            isStopping,
+            poseEstimating,
+            manualControl: Boolean(state.manualControl),
+            locStatus: state.locStatus,
+            missionReady: state.missionReady,
+          });
+        }
+      } catch {
+        // 화면 값이 오래됐어도 서버 상태를 못 읽으면 그 이유로 출발하지 않는다.
+      }
+    }
+    if (blocked) {
+      setMoveStatus(blocked);
+      return { ok: false, reason: blocked };
     }
 
-    void (async () => {
+    try {
       const isScent = Boolean(selectedWard && !dropPin && !poseEstimating);
       const target = resolveTargetPercent();
       let nextGoal = null;
@@ -1474,23 +1537,28 @@ function MovePage({
         };
         setNavGoal(nextGoal);
       }
+      // 홈 '발향청정'·AI 발향은 악취 시연이 아니라 발향(필요 시 청정) 경로로 보낸다.
+      const sprayFirst = Boolean(options.sprayFirst) || isScent;
       setIsMoving(true);
       setIsNavigating(true);
-      setMoveStatus(options.sprayFirst ? "와드로 이동" : "목표로 복귀");
+      setMoveStatus(sprayFirst ? "와드로 이동" : "목표로 복귀");
       if (isScent) {
         await captureScentReturnPose(gdmPose, mapMeta);
       } else {
         clearScentReturn();
       }
       try {
-        if (options.sprayFirst) {
+        if (sprayFirst) {
           await putMoveUi({
             sprayFirst: true,
+            clearBeforeSpray: true,
             sprayChannel: options.channel || null,
+            wardScents: normalizeWardScents(loadWardScents()),
           });
         }
-        await sendNavGoal({ x: 0, y: 0, yaw: 0, frame_id: "map" });
-        const odorNow = odorNowRef.current && !options.sprayFirst;
+        const odorNow = odorNowRef.current && !sprayFirst;
+        const mission = sprayFirst ? "scent" : odorNow ? "odor" : undefined;
+        await sendNavGoal({ x: 0, y: 0, yaw: 0, frame_id: "map", mission });
         await putMoveUi({
           selectedId: isScent ? selectedWard.id : selectedId,
           dropPin: null,
@@ -1501,20 +1569,30 @@ function MovePage({
           ...(odorNow ? { sprayFirst: false, sprayChannel: null } : {}),
         });
         setIsMoving(false);
-        setMoveStatus(options.sprayFirst ? "와드로 이동 중" : "목표로 복귀 중");
-        if (options.sprayFirst) announceScentConfigured(options.channel);
+        setMoveStatus(sprayFirst ? "와드로 이동 중" : "목표로 복귀 중");
+        if (sprayFirst && options.channel) announceScentConfigured(options.channel);
+        else if (sprayFirst && isScent) announceScentMission(selectedWard);
         else if (odorNow) announceOdorDepart();
         else if (isScent) announceScentMission(selectedWard);
         else announceMoveTo("목표");
+        return { ok: true };
       } catch (error) {
         setIsMoving(false);
         setIsNavigating(false);
-        if (options.sprayFirst) {
-          void putMoveUi({ sprayFirst: false, sprayChannel: null }).catch(() => {});
+        if (sprayFirst) {
+          void putMoveUi({ sprayFirst: false, sprayChannel: null, clearBeforeSpray: false }).catch(() => {});
         }
-        setMoveStatus(error?.message || (options.sprayFirst ? "와드 출발 실패" : "목표 복귀 실패"));
+        const reason = error?.message || (sprayFirst ? "와드 출발 실패" : "목표 복귀 실패");
+        setMoveStatus(reason);
+        return { ok: false, reason };
       }
-    })();
+    } catch (error) {
+      setIsMoving(false);
+      setIsNavigating(false);
+      const reason = error?.message || "룸으로 출발하지 못했습니다";
+      setMoveStatus(reason);
+      return { ok: false, reason };
+    }
   };
 
   const stopMove = useCallback(async () => {
@@ -1602,7 +1680,7 @@ function MovePage({
         : "위치 추정 하기";
   const notLocalized = locStatus === "not_localized" && !robotLocalized;
   const notReady = missionReady === false;
-  const goBlocked = notLocalized || notReady || manualControl;
+  const goBlocked = notLocalized || notReady;
   const modeHint = zoneKind
     ? zoneKind === "region"
       ? "지도를 드래그해서 위치 제한 구역을 그린 뒤 저장하세요"
@@ -1612,7 +1690,7 @@ function MovePage({
       ? "손을 떼면 바로 로봇에 보냅니다. 다시 그리면 다시 보냅니다"
       : "지도를 누른 채 드래그하면 방향 화살표가 생깁니다"
     : manualControl
-      ? "조이스틱 수동 조작 중입니다"
+      ? "조이스틱 수동 조작 중입니다. 명령은 받아 두고, 놓으면 바로 출발합니다"
     : notLocalized
       ? "위치 추정이 필요합니다. 위치 추정만 할 수 있습니다"
       : notReady
@@ -1660,7 +1738,7 @@ function MovePage({
     : null;
   const smellWard = wards.find((item) => !isKitchenWard(item)) ?? wards[0];
   const wardChip = chipWithPercent(
-    wardLiveChip(wardJudgment),
+    wardLiveChip(shownWardJudgment),
     smellWard ? wardVisuals[smellWard.id] : null,
   );
   const pathGoalScreen = isNavigating
@@ -1802,10 +1880,10 @@ function MovePage({
                   <polygon
                     key={`outline-${wardId ?? points}`}
                     points={points}
-                    className={`slam-room-poly ${activeScent ? `scent-${visual.tone}` : ""}`}
+                    className={`slam-room-poly ${activeScent ? `scent-${visual.tone} is-soft` : ""}`}
                     style={
                       activeScent
-                        ? { stroke: visual.color }
+                        ? { stroke: "none", fill: "none" }
                         : undefined
                     }
                   />
@@ -1825,10 +1903,29 @@ function MovePage({
           {mapLayout && (
             <svg className="slam-scent-svg" aria-hidden="true">
               <defs>
+                <filter
+                  id="room-scent-feather"
+                  x="-40%"
+                  y="-40%"
+                  width="180%"
+                  height="180%"
+                  colorInterpolationFilters="sRGB"
+                >
+                  <feGaussianBlur in="SourceGraphic" stdDeviation="18" />
+                </filter>
                 {roomClip ? (
-                  <clipPath id="room-scent-clip">
-                    <polygon points={roomClip.svg} />
-                  </clipPath>
+                  <mask
+                    id="room-scent-mask"
+                    maskUnits="userSpaceOnUse"
+                    x="0"
+                    y="0"
+                    width={mapLayout.containerW}
+                    height={mapLayout.containerH}
+                  >
+                    <g filter="url(#room-scent-feather)">
+                      <polygon points={roomClip.svg} fill="#ffffff" />
+                    </g>
+                  </mask>
                 ) : null}
                 {wards.map((ward) => {
                   const visual = wardVisuals[ward.id];
@@ -1876,12 +1973,11 @@ function MovePage({
                 return (
                   <g
                     key={`scent-${ward.id}`}
+                    mask={roomClip ? "url(#room-scent-mask)" : undefined}
                     clipPath={
-                      roomClip
-                        ? "url(#room-scent-clip)"
-                        : hasClip
-                          ? `url(#ward-clip-${ward.id})`
-                          : undefined
+                      !roomClip && hasClip
+                        ? `url(#ward-clip-${ward.id})`
+                        : undefined
                     }
                     style={{ "--wave-strength": strength }}
                   >
@@ -2299,14 +2395,31 @@ function MovePage({
                     initialView="chat"
                     seedPrompt={devSeed}
                     onBack={() => setAiChatOpen(false)}
-                    onApplyRecommendation={(payload) => {
+                    onApplyRecommendation={async (payload) => {
+                      if (payload?.goSpray) {
+                        try {
+                          await holdCurrentScent();
+                        } catch {
+                          // 고정을 못 해도 출발은 계속한다.
+                        }
+                      }
                       onApplyFragrance?.(payload);
-                      if (!payload?.goSpray) return;
-                      const blend = payload.blend || {};
-                      const channel = ["mint", "lavender", "orange"].find(
-                        (name) => Number(blend[name]) > 0,
-                      );
-                      startMove({ sprayFirst: true, channel });
+                      if (!payload?.goSpray) return { ok: true };
+                      const wardId = payload.wardId || aiTargetWard.id;
+                      const savedName = getWardScent(loadWardScents(), wardId).fragrance;
+                      const sprayChannel =
+                        savedName === "Lavender"
+                          ? "lavender"
+                          : savedName === "Orange"
+                            ? "orange"
+                            : savedName === "Mint" || savedName === "Peppermint"
+                              ? "mint"
+                              : null;
+                      const depart = await startMove({ sprayFirst: true, channel: sprayChannel });
+                      if (depart?.ok === false) {
+                        void releaseScentHold().catch(() => {});
+                      }
+                      return depart;
                     }}
                   />
                 ) : null}

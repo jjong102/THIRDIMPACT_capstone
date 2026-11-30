@@ -23,6 +23,7 @@ SPRAY_DONE = "발향이 완료되었습니다. 정찰을 시작합니다."
 SPRAY_START = "발향을 시작합니다."
 PURIFY_AND_SPRAY_START = "공기청정 및 발향을 시작합니다."
 ODOR_DEPART = "룸에서 악취가 탐지되었습니다. 룸으로 가서 공기청정 및 발향을 시작합니다."
+ODOR_NOTICED = "악취가 감지되었습니다."
 
 
 def scent_ko(name: str | None) -> str:

@@ -50,8 +50,7 @@ function screenBottomCenter(polygon, mapLayout) {
 
 /**
  * 한계구역(파란 구간)과 정찰제한구역(주황 방)을 주행 지도 위에 그린다.
- * 정찰제한구역은 집 핀과 따로인 방 이름표로 둔다.
- * 평소에는 "ROOM", 구역을 설정할 때(setupMode)만 "정찰제한구역"으로 보인다.
+ * ROOM 영역은 박스 스트로크 없이 가장자리가 흐려진 그라데이션으로만 보인다.
  */
 export default function MapZoneOverlay({
   mapLayout,
@@ -77,7 +76,6 @@ export default function MapZoneOverlay({
     const timer = window.setInterval(tick, 3000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
     };
   }, []);
 
@@ -99,10 +97,23 @@ export default function MapZoneOverlay({
   const boundaryScreen = boundaryAnchor
     ? mapPercentToContainer(boundaryAnchor[0], boundaryAnchor[1], mapLayout)
     : null;
+  const roomPoints = shapes.room ? screenPoints(shapes.room, mapLayout) : "";
 
   return (
     <>
       <svg className="slam-zones-svg" aria-hidden="true">
+        <defs>
+          <filter
+            id="slam-room-soft-blur"
+            x="-35%"
+            y="-35%"
+            width="170%"
+            height="170%"
+            colorInterpolationFilters="sRGB"
+          >
+            <feGaussianBlur in="SourceGraphic" stdDeviation="14" />
+          </filter>
+        </defs>
         {shapes.boundary ? (
           <polygon
             className="slam-zone-boundary"
@@ -110,15 +121,17 @@ export default function MapZoneOverlay({
           />
         ) : null}
         {shapes.room ? (
-          <polygon
-            className="slam-zone-room"
-            points={screenPoints(shapes.room, mapLayout)}
-            style={
-              roomColor
-                ? { fill: roomColor.fill, stroke: roomColor.stroke }
-                : undefined
-            }
-          />
+          <g filter="url(#slam-room-soft-blur)">
+            <polygon
+              className="slam-zone-room"
+              points={roomPoints}
+              style={
+                roomColor
+                  ? { fill: roomColor.fill, stroke: "none" }
+                  : { stroke: "none" }
+              }
+            />
+          </g>
         ) : null}
       </svg>
 

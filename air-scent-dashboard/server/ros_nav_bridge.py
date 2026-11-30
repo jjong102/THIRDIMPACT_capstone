@@ -114,6 +114,8 @@ _cancel_count = 0
 _command_counts: dict[str, int] = {}
 _amcl_pose: dict | None = None
 _manual_control = False
+_goal_gate = threading.Lock()
+_pending_goal = False
 _arrival_hold_until = 0.0
 _last_arrival_at = 0.0
 _last_status_key: tuple | None = None
@@ -362,6 +364,7 @@ def _on_arrival(_msg) -> None:
     _select_home_ward(patch)
     seq = _get_sequence()
     spray_first = bool(state.get("sprayFirst"))
+    clear_before = bool(state.get("clearBeforeSpray"))
     channel = str(state.get("sprayChannel") or "").strip().lower()
     if channel not in ("mint", "lavender", "orange"):
         channel = None
@@ -369,6 +372,7 @@ def _on_arrival(_msg) -> None:
         patch["scentMission"] = False   # 브라우저의 옛 도착 흐름(useScentMission)과 겹치지 않게
         patch["sprayFirst"] = False
         patch["sprayChannel"] = None
+        patch["clearBeforeSpray"] = False
     merge_ui(patch)
     print("[ros-nav-bridge] arrival_at_goal", file=sys.stderr)
     if seq.enabled:
@@ -376,6 +380,7 @@ def _on_arrival(_msg) -> None:
             reason="llm-spray" if spray_first else "arrival",
             spray_first=spray_first,
             channel=channel if spray_first else None,
+            clear_before=clear_before and spray_first,
         )
         print(f"[ros-nav-bridge] 도착 → {'발향부터' if spray_first else '자동 청정·발향'} {started}", file=sys.stderr)
 
@@ -439,6 +444,7 @@ def _on_impact_status(msg) -> None:
     loc_ready = None
     nav_active = None
     manual = _manual_control
+    release_goal = False
     if isinstance(payload, dict):
         robot_mode = str(payload.get("mode") or "").strip().lower() or None
         detail_raw = payload.get("detail")
@@ -456,7 +462,7 @@ def _on_impact_status(msg) -> None:
             nav_active = str(nav.get("phase") or "") in ("requesting", "executing")
         if "manual" in payload:
             manual = bool(payload.get("manual"))
-            _manual_control = manual
+            release_goal = _note_manual_control(manual)
         if robot_mode == "teach":
             phase = "setup"
         elif manual:
@@ -499,6 +505,8 @@ def _on_impact_status(msg) -> None:
             f"ready={ready} loc={loc_state} detail={detail}",
             file=sys.stderr,
         )
+    if release_goal:
+        _release_pending_goal()
 
 
 def _on_impact_event(msg) -> None:
@@ -764,15 +772,32 @@ def _on_localization(msg) -> None:
     _schedule_saved_pose_seed(raw)
 
 
-def _on_manual_control(msg) -> None:
-    global _manual_control, _last_status_key
-    value = bool(getattr(msg, "data", False))
-    if value == _manual_control:
-        return
-    _manual_control = value
-    _last_status_key = None
+def _note_manual_control(value: bool) -> bool:
+    """수동 값이 바뀌면 기록한다. 풀리면서 대기 명령이 있으면 True."""
+    global _manual_control, _last_status_key, _pending_goal
+    value = bool(value)
+    with _goal_gate:
+        if value == _manual_control:
+            return False
+        _manual_control = value
+        _last_status_key = None
+        flush = (not value) and _pending_goal
+        if flush:
+            _pending_goal = False
     _merge_if_changed({"manualControl": value})
     print(f"[ros-nav-bridge] manual_control {value}", file=sys.stderr)
+    return flush
+
+
+def _release_pending_goal() -> None:
+    print("[ros-nav-bridge] 수동 조작 해제 — 대기 중인 복귀를 시작", file=sys.stderr)
+    if not publish_goal():
+        print("[ros-nav-bridge] 대기 중이던 복귀를 보내지 못했습니다", file=sys.stderr)
+
+
+def _on_manual_control(msg) -> None:
+    if _note_manual_control(bool(getattr(msg, "data", False))):
+        _release_pending_goal()
 
 
 def _on_impact_goal(msg) -> None:
@@ -980,13 +1005,84 @@ def yaw_to_quaternion(yaw: float) -> tuple[float, float, float, float]:
     return (0.0, 0.0, math.sin(half), math.cos(half))
 
 
-def publish_goal(x: float = 0.0, y: float = 0.0, yaw: float = 0.0, frame_id: str = FRAME_ID) -> bool:
-    """지도에서 고른 좌표 대신, 저장된 목표로 복귀하는 Empty를 보낸다."""
-    del x, y, yaw, frame_id
-    result = publish_empty_command("go_to_goal")
-    if not result.get("ok"):
+_DEMO_RANK = {"seventy": 1, "scent": 2, "odor": 3}
+_DEMO_LABEL = {"seventy": "70% 재발향", "scent": "향 설정", "odor": "악취"}
+
+
+def _arrival_work_phase() -> str:
+    seq = _ui_state.get("arrivalSequence")
+    if not isinstance(seq, dict):
+        return ""
+    return str(seq.get("phase") or "")
+
+
+def _demo_trip_active() -> bool:
+    """출발했거나, 도착 후 청정·발향이 아직 돌고 있으면 시연이 로봇을 잡고 있다."""
+    if _pending_goal or _ui_state.get("isNavigating") or _ui_state.get("missionPhase") == "return":
+        return True
+    try:
+        if _get_sequence().running():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return _arrival_work_phase() in ("purify", "unscented", "spray")
+
+
+def _preempt_demo_mission(previous: str, kind: str) -> None:
+    """더 높은 시연이 들어오면 진행 중인 낮은 시연만 멈춘다. 새 목표 표시는 지우지 않는다."""
+    global _pending_goal
+    with _goal_gate:
+        _pending_goal = False
+    try:
+        seq = _get_sequence()
+        if seq.running():
+            seq.stop()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ros-nav-bridge] 낮은 시연 중단 실패: {exc}", file=sys.stderr)
+    label = _DEMO_LABEL.get(previous) or "진행 중인 이동"
+    print(
+        f"[ros-nav-bridge] 시연 우선순위 — {_DEMO_LABEL[kind]}가 {label}보다 우선이라 그 작업을 멈춤",
+        file=sys.stderr,
+    )
+
+
+def _begin_demo_mission(kind: str) -> bool:
+    """악취 > 향 설정 > 70%. 낮은 시연은 높은 시연이 로봇을 잡고 있으면 출발하지 않는다."""
+    global _last_error
+    if kind not in _DEMO_RANK:
+        return True
+    current = str(_ui_state.get("demoMission") or "")
+    active = _demo_trip_active()
+    if active and current == "odor" and kind != "odor":
+        _last_error = "악취 시연이 진행 중이라 그 작업이 끝날 때까지 기다립니다"
+        print(f"[ros-nav-bridge] {_last_error} ({_DEMO_LABEL[kind]})", file=sys.stderr)
         return False
-    state = snapshot_ui()
+    if active and current == "scent" and kind == "seventy":
+        _last_error = "향 설정 시연이 진행 중이라 70% 재발향은 기다립니다"
+        print(f"[ros-nav-bridge] {_last_error}", file=sys.stderr)
+        return False
+    if active and not current and kind != "odor" and _arrival_work_phase() in ("purify", "unscented", "spray"):
+        _last_error = "진행 중인 시연이 있어 출발하지 않습니다"
+        print(f"[ros-nav-bridge] {_last_error} ({_DEMO_LABEL[kind]})", file=sys.stderr)
+        return False
+    if active and current == kind and kind != "scent":
+        pass
+    elif active and (
+        (current == "seventy" and kind in ("scent", "odor"))
+        or (current == "scent" and kind in ("odor", "scent"))
+        or (not current and kind == "odor")
+    ):
+        _preempt_demo_mission(current, kind)
+    patch: dict = {"demoMission": kind}
+    if kind == "odor":
+        patch["sprayFirst"] = False
+        patch["sprayChannel"] = None
+        patch["clearBeforeSpray"] = False
+    merge_ui(patch)
+    return True
+
+
+def _arm_goal_ui() -> None:
     patch = {
         "isNavigating": True,
         "navStatus": "EXECUTING",
@@ -995,10 +1091,38 @@ def publish_goal(x: float = 0.0, y: float = 0.0, yaw: float = 0.0, frame_id: str
         "missionPhase": "return",
     }
     _select_home_ward(patch)
-    if not state.get("selectedId") and patch.get("selectedId"):
-        pass
     merge_ui(patch)
-    global _goal_count
+
+
+def publish_goal(
+    x: float = 0.0,
+    y: float = 0.0,
+    yaw: float = 0.0,
+    frame_id: str = FRAME_ID,
+    mission: str | None = None,
+) -> bool:
+    """지도에서 고른 좌표 대신, 저장된 목표로 복귀하는 Empty를 보낸다.
+    수동 조작 중이면 명령을 기억만 하고, 조이스틱을 놓는 순간 보낸다."""
+    global _pending_goal, _goal_count
+    del x, y, yaw, frame_id
+    kind = str(mission or "").strip().lower()
+    if kind in _DEMO_RANK and not _begin_demo_mission(kind):
+        return False
+    with _goal_gate:
+        if _manual_control:
+            _pending_goal = True
+            queued = True
+        else:
+            _pending_goal = False
+            queued = False
+    if queued:
+        _arm_goal_ui()
+        print("[ros-nav-bridge] 수동 조작 중 — 복귀 명령을 기억함", file=sys.stderr)
+        return True
+    result = publish_empty_command("go_to_goal")
+    if not result.get("ok"):
+        return False
+    _arm_goal_ui()
     with _lock:
         _goal_count += 1
     return True
@@ -1249,7 +1373,9 @@ exit 1
 
 def cancel_navigation() -> dict:
     """복귀를 멈추고 정찰을 재개한다. 속도 토픽은 건드리지 않는다."""
-    global _cancel_count
+    global _cancel_count, _pending_goal
+    with _goal_gate:
+        _pending_goal = False
     _get_sequence().stop()
     result = publish_empty_command("go_around")
     with _lock:
@@ -1262,6 +1388,8 @@ def cancel_navigation() -> dict:
                 "scentMission": False,
                 "sprayFirst": False,
                 "sprayChannel": None,
+                "clearBeforeSpray": False,
+                "demoMission": None,
                 "missionPhase": "patrol",
             }
         )
@@ -1281,6 +1409,8 @@ def publish_diffusion_complete() -> dict:
                 "scentMission": False,
                 "sprayFirst": False,
                 "sprayChannel": None,
+                "clearBeforeSpray": False,
+                "demoMission": None,
                 "missionPhase": "patrol",
             }
         )
@@ -1339,6 +1469,11 @@ def default_ui_state() -> dict:
         "fragranceWardId": None,
         "sprayFirst": False,
         "sprayChannel": None,
+        "clearBeforeSpray": False,
+        "demoMission": None,
+        "skipSprayDone": False,
+        # 와드에 정해 둔 향. 브라우저 localStorage 만 쓰면 다른 PC 화면이 그대로다.
+        "wardScents": {},
         "updatedAt": None,
     }
 
@@ -1413,6 +1548,45 @@ def _normalize_pin(item: object) -> dict | None:
     return {"x": x, "y": y, "yaw": yaw, "dragPx": drag_px_n}
 
 
+_SCENT_IDS = {
+    "mint": "Mint",
+    "peppermint": "Mint",
+    "lavender": "Lavender",
+    "orange": "Orange",
+}
+
+
+def _normalize_ward_scents(raw: object) -> dict:
+    """와드별 설정 향. 화면 이름표(와드 오른쪽)가 모든 웹에서 같게 서버가 가진다."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for ward_id, item in list(raw.items())[:8]:
+        wid = str(ward_id or "").strip()
+        if not wid or not isinstance(item, dict):
+            continue
+        if item.get("unset") is True:
+            out[wid] = {"unset": True}
+            continue
+        key = str(item.get("fragrance") or "").strip().lower()
+        fragrance = _SCENT_IDS.get(key)
+        if fragrance is None:
+            if "lavender" in key or "라벤더" in key:
+                fragrance = "Lavender"
+            elif "orange" in key or "오렌지" in key:
+                fragrance = "Orange"
+            elif "mint" in key or "민트" in key:
+                fragrance = "Mint"
+            else:
+                continue
+        try:
+            level = int(round(float(item.get("level") or 0)))
+        except (TypeError, ValueError):
+            level = 0
+        out[wid] = {"fragrance": fragrance, "level": max(0, min(100, level))}
+    return out
+
+
 def _load_ui_state() -> dict:
     state = default_ui_state()
     try:
@@ -1478,6 +1652,8 @@ def _load_ui_state() -> dict:
     state["fragranceSpraying"] = bool(state.get("fragranceSpraying"))
     ward_id = state.get("fragranceWardId")
     state["fragranceWardId"] = str(ward_id) if ward_id else None
+    state["wardScents"] = _normalize_ward_scents(state.get("wardScents"))
+    state["demoMission"] = None
     state["rev"] = int(state.get("rev") or 0)
     return state
 
@@ -1520,10 +1696,80 @@ def snapshot_ui() -> dict:
     return snap
 
 
+def _home_scent_channel(state: dict) -> str | None:
+    """주방 와드를 뺀 핀 이름표 향."""
+    fragrance_channel = {
+        "mint": "mint",
+        "peppermint": "mint",
+        "페퍼민트": "mint",
+        "민트": "mint",
+        "lavender": "lavender",
+        "라벤더": "lavender",
+        "orange": "orange",
+        "오렌지": "orange",
+    }
+    wards = [ward for ward in (state.get("wards") or []) if isinstance(ward, dict)]
+
+    def kitchen(ward: dict) -> bool:
+        ward_id = str(ward.get("id") or "").strip().lower().replace("-", "_")
+        name = str(ward.get("name") or "").strip()
+        return ward_id in ("room_2", "room2", "ward_home_2") or name == "주방"
+
+    ward = next((item for item in wards if not kitchen(item)), None)
+    if ward is None and wards:
+        ward = wards[0]
+    if ward is None:
+        return None
+    scents = state.get("wardScents") if isinstance(state.get("wardScents"), dict) else {}
+    saved = scents.get(str(ward.get("id") or ""))
+    if isinstance(saved, dict) and saved.get("unset") is True:
+        return None
+    fragrance = str((saved or {}).get("fragrance") or "").strip().lower()
+    return fragrance_channel.get(fragrance)
+
+
+def _drop_old_scent_trip(old: str, new: str) -> None:
+    """향을 바꾸면 이전 향의 70% 출발은 기억에서 지우고, 이미 나갔으면 취소한다."""
+    global _pending_goal
+    channel = str(_ui_state.get("sprayChannel") or "")
+    if channel == new and (_ui_state.get("sprayFirst") or _ui_state.get("clearBeforeSpray")):
+        return
+    phase = str((_ui_state.get("arrivalSequence") or {}).get("phase") or "")
+    if phase not in ("", "done", "stopped"):
+        return
+    with _goal_gate:
+        pending = bool(_pending_goal)
+        old_trip = channel == old and (
+            bool(_ui_state.get("sprayFirst")) or bool(_ui_state.get("isNavigating")) or pending
+        )
+        if not old_trip:
+            return
+        if pending:
+            _pending_goal = False
+    published = bool(_ui_state.get("isNavigating")) and not pending
+    if not published:
+        merge_ui(
+            {
+                "isNavigating": False,
+                "navStatus": None,
+                "scentMission": False,
+                "sprayFirst": False,
+                "sprayChannel": None,
+                "clearBeforeSpray": False,
+                "missionPhase": "manual" if _manual_control else "patrol",
+            }
+        )
+        print(f"[ros-nav-bridge] 향 변경 {old} → {new} — 대기 중이던 {old} 출발 취소", file=sys.stderr)
+        return
+    print(f"[ros-nav-bridge] 향 변경 {old} → {new} — 진행 중이던 {old} 출발 취소", file=sys.stderr)
+    cancel_navigation()
+
+
 def merge_ui(patch: dict | None) -> dict:
     if not isinstance(patch, dict):
         return snapshot_ui()
 
+    scent_change = None
     with _ui_lock:
         if "wards" in patch:
             wards = [_normalize_ward(item) for item in (patch.get("wards") or [])]
@@ -1555,6 +1801,9 @@ def merge_ui(patch: dict | None) -> dict:
         if "missionPhase" in patch:
             phase = str(patch.get("missionPhase") or "").strip().lower() or None
             _ui_state["missionPhase"] = phase if phase in MISSION_PHASES else None
+        if "demoMission" in patch:
+            mission = str(patch.get("demoMission") or "").strip().lower()
+            _ui_state["demoMission"] = mission if mission in _DEMO_RANK else None
         if "missionReady" in patch:
             ready = patch.get("missionReady")
             _ui_state["missionReady"] = ready if isinstance(ready, bool) else None
@@ -1622,14 +1871,26 @@ def merge_ui(patch: dict | None) -> dict:
             _ui_state["fragranceWardId"] = str(ward_id) if ward_id else None
         if "sprayFirst" in patch:
             _ui_state["sprayFirst"] = bool(patch.get("sprayFirst"))
+        if "clearBeforeSpray" in patch:
+            _ui_state["clearBeforeSpray"] = bool(patch.get("clearBeforeSpray"))
+        if "skipSprayDone" in patch:
+            _ui_state["skipSprayDone"] = bool(patch.get("skipSprayDone"))
         if "sprayChannel" in patch:
             channel = str(patch.get("sprayChannel") or "").strip().lower()
             _ui_state["sprayChannel"] = channel if channel in ("mint", "lavender", "orange") else None
+        if "wardScents" in patch:
+            before = _home_scent_channel(_ui_state)
+            _ui_state["wardScents"] = _normalize_ward_scents(patch.get("wardScents"))
+            after = _home_scent_channel(_ui_state)
+            scent_change = (before, after) if before and after and before != after else None
 
         _ui_state["rev"] = int(_ui_state.get("rev") or 0) + 1
         _ui_state["updatedAt"] = time.time()
         _save_ui_state(_ui_state)
-        return json.loads(json.dumps(_ui_state))
+        saved = json.loads(json.dumps(_ui_state))
+    if scent_change:
+        _drop_old_scent_trip(scent_change[0], scent_change[1])
+    return saved
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1650,6 +1911,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(status)
             self._cors()
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -1769,6 +2031,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200 if result.get("ok") else 503, result)
             return
 
+        if path == "/api/nav/demo-peak":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            result = _get_sequence().finish_patrol_if_idle()
+            self._send_json(200 if result.get("ok") else 503, result)
+            return
+
         if path in ("/api/nav/diffusion_complete", "/api/nav/go_around"):
             length = int(self.headers.get("Content-Length", "0"))
             if length:
@@ -1854,7 +2124,14 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/nav/goal":
-                sent = publish_goal(x, y, yaw, frame_id)
+                mission = None
+                try:
+                    parsed = json.loads(raw or b"{}")
+                    if isinstance(parsed, dict):
+                        mission = parsed.get("mission")
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    mission = None
+                sent = publish_goal(x, y, yaw, frame_id, mission=mission)
                 topic = f"/{GO_TO_GOAL_TOPIC}"
             else:
                 sent = publish_initial_pose(x, y, yaw, frame_id)
@@ -1895,6 +2172,7 @@ _sequence: ArrivalSequence | None = None
 
 def _go_around_after_sequence() -> dict:
     """도착 후 청정·발향이 끝나면 정찰 재개 (publish_diffusion_complete 와 같지만 순서를 멈추지 않음)."""
+    skip_done = bool(snapshot_ui().get("skipSprayDone"))
     result = publish_empty_command("go_around")
     if result.get("ok"):
         merge_ui({
@@ -1903,9 +2181,13 @@ def _go_around_after_sequence() -> dict:
             "scentMission": False,
             "sprayFirst": False,
             "sprayChannel": None,
+            "clearBeforeSpray": False,
+            "demoMission": None,
+            "skipSprayDone": False,
             "missionPhase": "patrol",
         })
-        speak(SPRAY_DONE)
+        if not skip_done:
+            speak(SPRAY_DONE)
     return result
 
 
@@ -1927,7 +2209,12 @@ def main() -> None:
     _import_ros()
     threading.Thread(target=ensure_ros, daemon=True).start()
     global _ward_dispatch
-    _ward_dispatch = WardDispatch(publish_goal, snapshot_ui, merge_ui, lambda: _get_sequence().running())
+    _ward_dispatch = WardDispatch(
+        lambda: publish_goal(mission="odor"),
+        snapshot_ui,
+        merge_ui,
+        lambda: _get_sequence().running(),
+    )
     _ward_dispatch.start()
     global _robot_launch
     _robot_launch = RobotLaunchWatch(

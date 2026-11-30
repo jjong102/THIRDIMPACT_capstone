@@ -10,13 +10,20 @@ import MorePage from "./pages/MorePage";
 import useArduinoControllers from "./hooks/useArduinoControllers";
 import useMqttAirQuality from "./hooks/useMqttAirQuality";
 import useScentMission from "./hooks/useScentMission";
+import useWardScentSync from "./hooks/useWardScentSync";
 import useScentMissionNav from "./hooks/useScentMissionNav";
 import useOdorResponse from "./hooks/useOdorResponse";
-import useFoundingDemo from "./hooks/useFoundingDemo";
-import { persistWardScent } from "./utils/wardStorage";
+import { fetchMoveUi, putMoveUi } from "./services/moveUi";
+import {
+  loadWardScents,
+  loadWards,
+  normalizeWardScents,
+  persistWardScent,
+} from "./utils/wardStorage";
 import { clampTargetPercent, resolveMistScale } from "./utils/fragranceIntensity";
 import { mockRobotData } from "./data/mockData";
-import { scentDisplayName } from "./data/scentRecipes";
+import { dominantScentChannel, scentDisplayName } from "./data/scentRecipes";
+import { putDeviceState } from "./services/fragranceSerial";
 import {
   loadInitialFragranceState,
   saveFragranceSession,
@@ -33,6 +40,38 @@ import {
 } from "./utils/airPurifierStorage";
 
 const SCREENSAVER_IDLE_MS = 45000;
+const LABEL_WARD_IDS = ["room_1", "room1", "ward-home-1", "ward_home_1"];
+
+function publishWardLabel(wardId) {
+  const scents = normalizeWardScents(loadWardScents());
+  const saved =
+    (wardId && scents[wardId] && !scents[wardId].unset && scents[wardId]) ||
+    Object.values(scents).find((item) => item && !item.unset) ||
+    null;
+  if (!saved) {
+    return putMoveUi({ wardScents: scents }).catch(() => {});
+  }
+  const ids = new Set([
+    ...LABEL_WARD_IDS,
+    ...Object.keys(scents),
+    ...loadWards().map((ward) => ward?.id),
+  ]);
+  if (wardId) ids.add(wardId);
+  return fetchMoveUi()
+    .then((state) => {
+      for (const ward of state?.wards || []) {
+        if (ward?.id) ids.add(ward.id);
+      }
+    })
+    .catch(() => {})
+    .then(() => {
+      for (const id of ids) {
+        if (id) scents[id] = saved;
+      }
+      return putMoveUi({ wardScents: scents });
+    })
+    .catch(() => {});
+}
 
 function App() {
   const [activePage, setActivePage] = useState("home");
@@ -159,6 +198,7 @@ function App() {
     savedFragrance.lastDispenseAt
   );
 
+  useWardScentSync();
   const mqttAirQuality = useMqttAirQuality();
   const { goToWard, mapMeta } = useScentMissionNav();
   useOdorResponse({
@@ -198,8 +238,6 @@ function App() {
   );
 
   const {
-    setExternalControl,
-    sendControlCommands,
     arduinoConnected,
     reconnectArduino,
     isAirSending,
@@ -228,12 +266,6 @@ function App() {
     setFragranceDiffusing,
     setFragranceDispenseComplete,
     mistScale,
-  });
-
-  const foundingDemo = useFoundingDemo({
-    mqttAirQuality,
-    sendControlCommands,
-    setExternalControl,
   });
 
   useEffect(() => {
@@ -284,6 +316,7 @@ function App() {
         if (payload.intensity) patch.level = clampTargetPercent(payload.intensity);
         if (Object.keys(patch).length > 0) {
           persistWardScent(payload.wardId, patch);
+          void publishWardLabel(payload.wardId);
         }
       }
 
@@ -334,6 +367,24 @@ function App() {
 
     if (!persistOnly) {
       setActivePage("home");
+    }
+
+    const blend = typeof payload === "object" ? payload?.blend : null;
+    const channel = dominantScentChannel(blend);
+    if (channel) {
+      const channels = {
+        mint: channel === "mint",
+        lavender: channel === "lavender",
+        orange: channel === "orange",
+      };
+      void putDeviceState({
+        fragranceBlend: {
+          mint: channel === "mint" ? 100 : 0,
+          lavender: channel === "lavender" ? 100 : 0,
+          orange: channel === "orange" ? 100 : 0,
+        },
+        fragranceChannels: channels,
+      }).catch(() => {});
     }
   }, []);
 
@@ -432,7 +483,6 @@ function App() {
             mqttAirQuality={mqttAirQuality}
             arduinoConnected={arduinoConnected}
             onReconnectArduino={reconnectArduino}
-            foundingDemo={foundingDemo}
           />
         );
 

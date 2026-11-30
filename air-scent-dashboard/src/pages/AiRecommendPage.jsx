@@ -168,26 +168,8 @@ function AiRecommendPage({
   const buildContextPayload = useCallback(
     (userForm) => ({
       userInput: userForm,
-      bme688: {
-        airStatus: data.airStatus,
-        airQuality: data.airQuality,
-        pm25: data.pm25,
-        humidity: data.humidity,
-        temperature: data.temperature,
-        gasResistance: data.gasResistance,
-      },
-      mqtt: {
-        label: mqttAirQuality?.label,
-        confidence: mqttAirQuality?.confidence,
-      },
-      timePeriod: period,
-      cartridgeRemaining: fragranceCartridgeRemaining,
-      lastDispenseAt,
-      context: {
-        bme688: { humidity: data.humidity },
-      },
     }),
-    [data, mqttAirQuality, period, fragranceCartridgeRemaining, lastDispenseAt]
+    []
   );
 
   const runValidation = useCallback(
@@ -556,14 +538,23 @@ function AiRecommendPage({
         wardId: targetWardId,
         wardName: targetWardName,
       };
-      onApplyRecommendation?.({
+      const depart = await onApplyRecommendation?.({
         ...applyPayload,
         persistOnly: true,
         goSpray: true,
       });
+      if (depart?.ok === false) {
+        appendMessage({
+          role: "ai",
+          text: depart.reason || "룸으로 출발하지 못했습니다. 정찰을 유지합니다.",
+        });
+        setChatStatus("awaitingConfirm");
+        return;
+      }
 
       appendMessage({
         role: "ai",
+        silent: true,
         text: `${scentLabel(scentName, "ko")}로 향기가 설정되었습니다. 룸에 가서 발향을 시작합니다.`,
       });
       await wait(3200);

@@ -19,6 +19,11 @@ const initialState = {
   hasData: false,
   roomId: "default",
   demo: false,
+  mqttPriority: true,
+  demoArmed: false,
+  demoButton: false,
+  demoLabel: null,
+  demoScript: false,
   rooms: {},
   logs: [],
 };
@@ -86,6 +91,23 @@ function buildState(data, health = null) {
     hasData: Boolean(data.raw) || Object.keys(rooms).length > 0,
     roomId: data.room_id ?? "default",
     demo: Boolean(data.demo),
+    mqttPriority: data.mqtt_priority !== false,
+    demoArmed: Boolean(data.demo_armed),
+    demoButton: Boolean(data.demo_button),
+    demoLabel: data.demo_label ?? null,
+    demoScript: Boolean(data.demo_script),
+    demoTiming: {
+      riseSec: Number(data.demo_timing?.riseSec) || 30,
+      fallSec: Number(data.demo_timing?.fallSec) || 200,
+      purifySec: Number(data.demo_timing?.purifySec) || 30,
+      fallTo: Number(data.demo_timing?.fallTo) || 70,
+      holdSec: Number.isFinite(Number(data.demo_timing?.holdSec))
+        ? Number(data.demo_timing.holdSec)
+        : 5,
+      detectSec: Number.isFinite(Number(data.demo_timing?.detectSec))
+        ? Number(data.demo_timing.detectSec)
+        : 10,
+    },
     rooms,
     logs: Array.isArray(data.logs) ? data.logs : [],
   };
@@ -129,6 +151,17 @@ function sameAir(a, b) {
     a.hasData === b.hasData &&
     a.roomId === b.roomId &&
     a.demo === b.demo &&
+    a.mqttPriority === b.mqttPriority &&
+    a.demoArmed === b.demoArmed &&
+    a.demoButton === b.demoButton &&
+    a.demoLabel === b.demoLabel &&
+    a.demoScript === b.demoScript &&
+    a.demoTiming?.riseSec === b.demoTiming?.riseSec &&
+    a.demoTiming?.fallSec === b.demoTiming?.fallSec &&
+    a.demoTiming?.purifySec === b.demoTiming?.purifySec &&
+    a.demoTiming?.fallTo === b.demoTiming?.fallTo &&
+    a.demoTiming?.holdSec === b.demoTiming?.holdSec &&
+    a.demoTiming?.detectSec === b.demoTiming?.detectSec &&
     roomKey(a.rooms) === roomKey(b.rooms) &&
     logsKey(a.logs) === logsKey(b.logs)
   );

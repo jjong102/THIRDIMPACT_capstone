@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef } from "react";
 
 import { fetchMoveUi, putMoveUi } from "../services/moveUi";
-import { MAX_WARDS, saveWards, wardDisplayName } from "../utils/wardStorage";
+import {
+  MAX_WARDS,
+  loadWardScents,
+  normalizeWardScents,
+  sameWardScents,
+  saveWardScents,
+  saveWards,
+  wardDisplayName,
+} from "../utils/wardStorage";
 
 const POLL_MS = 1000;
 
@@ -41,6 +49,14 @@ function normalizeWards(list) {
     }))
     .filter((ward) => ward.id && Number.isFinite(ward.x) && Number.isFinite(ward.y))
     .slice(0, MAX_WARDS);
+}
+
+/** 서버에 올라온 와드 향을 이 화면 이름표에 바로 반영한다. 빈 값은 이 브라우저 설정을 지우지 않는다. */
+function applySharedWardScents(raw) {
+  const remote = normalizeWardScents(raw?.wardScents);
+  if (Object.keys(remote).length === 0) return;
+  if (sameWardScents(remote, loadWardScents())) return;
+  saveWardScents(remote);
 }
 
 function normalizePin(pin) {
@@ -261,6 +277,7 @@ export default function useMoveUiSync({
 
     async function ingest(raw) {
       if (!raw || cancelled) return;
+      applySharedWardScents(raw);
 
       if (
         !hydratedRef.current &&

@@ -3,7 +3,7 @@ import { sendFragranceCommands } from "./fragranceSerial";
 const API_BASE = import.meta.env.VITE_GDM_API ?? "";
 
 export async function fetchMoveUi() {
-  const response = await fetch(`${API_BASE}/api/nav/ui`);
+  const response = await fetch(`${API_BASE}/api/nav/ui`, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`move ui failed (${response.status})`);
   }
