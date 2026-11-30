@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import { fragranceBridgePlugin } from './vite.fragranceBridge.js'
@@ -8,6 +9,7 @@ import { ttsBridgePlugin } from './vite.ttsBridge.js'
 import { gdmBridgePlugin } from './vite.gdmBridge.js'
 import { rosNavBridgePlugin } from './vite.rosNavBridge.js'
 import { systemBridgePlugin } from './vite.systemBridge.js'
+import { mapsBridgePlugin } from './vite.mapsBridge.js'
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
@@ -29,9 +31,14 @@ export default defineConfig(({ mode }) => {
       gdmBridgePlugin(),
       rosNavBridgePlugin(),
       systemBridgePlugin(),
+      mapsBridgePlugin(),
     ],
     server: {
       host: true,
+      https: {
+        key: fs.readFileSync(new URL('./certs/key.pem', import.meta.url)),
+        cert: fs.readFileSync(new URL('./certs/cert.pem', import.meta.url)),
+      },
       proxy: {
         '/api/fragrance': 'http://127.0.0.1:5174',
         '/api/mqtt': 'http://127.0.0.1:5175',

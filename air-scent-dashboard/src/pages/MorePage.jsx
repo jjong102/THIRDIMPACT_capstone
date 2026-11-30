@@ -1,4 +1,4 @@
-import { Check, Eye, Heart, Mic, Moon, Network, Play, PlugZap, Power, RefreshCw, RotateCw, Sparkles, SprayCan, Usb, Volume2, Wifi, WifiOff, Wind } from "lucide-react";
+import { Check, Eye, Heart, Map, Mic, Moon, Network, Play, PlugZap, Power, RefreshCw, RotateCw, Sparkles, SprayCan, Usb, Volume2, Wifi, WifiOff, Wind } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import AlpacaCharacter from "../components/screensaver/AlpacaCharacter";
@@ -14,7 +14,7 @@ import {
 import { fetchSystemHosts, requestSystemPower } from "../services/systemPower";
 import { fetchSttHealth } from "../services/sttTranscribe";
 import { fetchSpeakerVolume, fetchVoiceClips, playVoiceClip, setSpeakerVolume, speakText } from "../services/ttsSpeak";
-import { setLivingScentDemo } from "../services/mqttAirQuality";
+import { setDemoTiming, setLivingScentDemo, setMqttPriority } from "../services/mqttAirQuality";
 import { AIR_PURIFIER_MODE, AIR_PURIFIER_MODE_LABELS } from "../utils/airPurifierCommand";
 import { clampTargetPercent } from "../utils/fragranceIntensity";
 import { displayWardScentLabel } from "../utils/scentVisual";
@@ -26,8 +26,10 @@ import {
   wardDisplayName,
 } from "../utils/wardStorage";
 
+import MapSettingsPanel from "../components/MapSettingsPanel";
 import "./MorePage.css";
 import { scentLabel } from "../data/scentRecipes";
+import { loadDeveloperMode, saveDeveloperMode } from "../utils/developerMode";
 
 function CharacterPreview({ characterId }) {
   switch (characterId) {
@@ -143,11 +145,23 @@ function livingSensorStatus(mqttAirQuality) {
 }
 
 const LIVING_DEMO_SCENTS = [
-  { id: "fresh", label: "Fresh Air", hint: "공기" },
-  { id: "odor", label: "odor", hint: "악취" },
-  { id: "orange", label: "Orange", hint: "오렌지" },
-  { id: "mint", label: "Peppermint", hint: "페퍼민트" },
+  { id: "orange", label: "오렌지" },
+  { id: "lavender", label: "라벤더" },
+  { id: "mint", label: "페퍼민트" },
+  { id: "odor", label: "악취" },
+  { id: "fresh", label: "무향" },
 ];
+
+function demoIdFromLabel(label) {
+  const text = String(label ?? "").trim().toLowerCase();
+  if (!text) return null;
+  if (/odor|악취|vinegar|식초/.test(text)) return "odor";
+  if (/lavender|라벤더/.test(text)) return "lavender";
+  if (/orange|오렌지/.test(text)) return "orange";
+  if (/mint|민트|peppermint/.test(text)) return "mint";
+  if (/fresh|\bair\b|공기|무향/.test(text)) return "fresh";
+  return sensorLabelTone(text);
+}
 
 function describeSttStatus(payload) {
   if (!payload?.ok) {
@@ -196,6 +210,7 @@ const MORE_TAB_KEY = "air-scent:more-tab";
 const MORE_TABS = [
   { id: "device", label: "기기", Icon: Network },
   { id: "control", label: "제어", Icon: Wind },
+  { id: "map", label: "맵", Icon: Map },
   { id: "demo", label: "시연", Icon: Sparkles },
   { id: "screen", label: "화면", Icon: Eye },
   { id: "voice", label: "음성", Icon: Volume2 },
@@ -205,6 +220,7 @@ const MORE_TAB_ALIASES = {
   hosts: "device",
   air: "control",
   fragrance: "control",
+  logs: "demo",
 };
 
 function loadMoreTab() {
@@ -230,10 +246,10 @@ function MorePage({
   fragranceOn = false,
   fragranceChannels = {},
   onToggleFragranceChannel,
+  onStopFragrance,
   mqttAirQuality = null,
   arduinoConnected = false,
   onReconnectArduino,
-  foundingDemo = null,
 }) {
   const [arduinoBusy, setArduinoBusy] = useState(false);
   /** 켜면 버튼이 기기를 움직이지 않고 화면 표시만 실제 상태에 맞춘다 (본체 버튼으로 어긋났을 때). */
@@ -242,6 +258,7 @@ function MorePage({
   const [speakerTestBusy, setSpeakerTestBusy] = useState(false);
   const volumeTimerRef = useRef(null);
   const [activeTab, setActiveTab] = useState(loadMoreTab);
+  const [developerMode, setDeveloperMode] = useState(loadDeveloperMode);
   const [pendingAction, setPendingAction] = useState(null);
   const [powerBusy, setPowerBusy] = useState(false);
   const [powerError, setPowerError] = useState("");
@@ -254,6 +271,49 @@ function MorePage({
   });
   const [sttBusy, setSttBusy] = useState(false);
   const [demoBusy, setDemoBusy] = useState(false);
+  const [priorityBusy, setPriorityBusy] = useState(false);
+  /** 분무 시간 (11/15): 0 = 계속, 30·60 = 이 화면에서 켠 뒤 그 초가 지나면 자동으로 끔 */
+  const [sprayTimer, setSprayTimer] = useState(0);
+  const [sprayEndsAt, setSprayEndsAt] = useState(null);
+  const [sprayNow, setSprayNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!fragranceOn) setSprayEndsAt(null);
+  }, [fragranceOn]);
+
+  useEffect(() => {
+    if (!sprayEndsAt) return undefined;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setSprayNow(now);
+      if (now >= sprayEndsAt) {
+        setSprayEndsAt(null);
+        onStopFragrance?.();
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [sprayEndsAt, onStopFragrance]);
+
+  const sprayLeft = sprayEndsAt ? Math.max(0, Math.ceil((sprayEndsAt - sprayNow) / 1000)) : null;
+
+  const toggleChannelWithTimer = (channelId) => {
+    const turningOn = !(fragranceOn && fragranceChannels[channelId]);
+    onToggleFragranceChannel?.(channelId);
+    if (turningOn && sprayTimer > 0 && !sprayEndsAt) {
+      setSprayNow(Date.now());
+      setSprayEndsAt(Date.now() + sprayTimer * 1000);
+    }
+  };
+
+  const chooseSprayTimer = (seconds) => {
+    setSprayTimer(seconds);
+    if (seconds > 0 && fragranceOn) {
+      setSprayNow(Date.now());
+      setSprayEndsAt(Date.now() + seconds * 1000);
+    } else {
+      setSprayEndsAt(null);
+    }
+  };
   const [voiceBusyId, setVoiceBusyId] = useState(null);
   const [voiceClips, setVoiceClips] = useState([]);
   const [voiceLoading, setVoiceLoading] = useState(false);
@@ -261,11 +321,44 @@ function MorePage({
   const [voiceMessage, setVoiceMessage] = useState("");
   const logBodyRef = useRef(null);
   const selectedCharacter = getScreensaverCharacter(screensaverCharacterId);
+  const [demoTiming, setDemoTimingState] = useState({
+    purifySec: 30,
+    riseSec: 30,
+    fallSec: 200,
+    fallTo: 70,
+    holdSec: 5,
+    detectSec: 10,
+  });
+  const [timingOpen, setTimingOpen] = useState(false);
+  useEffect(() => {
+    // 시간설정 창이 열려 있으면 폴링 값이 슬라이더를 도로 끌어올리지 않게 한다.
+    if (timingOpen) return;
+    const next = mqttAirQuality?.demoTiming;
+    if (!next) return;
+    setDemoTimingState((prev) =>
+      prev.purifySec === next.purifySec &&
+      prev.riseSec === next.riseSec &&
+      prev.fallSec === next.fallSec &&
+      prev.fallTo === next.fallTo &&
+      prev.holdSec === next.holdSec &&
+      prev.detectSec === next.detectSec
+        ? prev
+        : {
+            purifySec: next.purifySec,
+            riseSec: next.riseSec,
+            fallSec: next.fallSec,
+            fallTo: next.fallTo ?? 70,
+            holdSec: next.holdSec ?? 5,
+            detectSec: next.detectSec ?? 10,
+          }
+    );
+  }, [mqttAirQuality?.demoTiming, timingOpen]);
   const mqttLogs = useMemo(
     () =>
       (mqttAirQuality?.logs ?? []).filter(
         (line) =>
-          (line?.kind === "mqtt" || line?.kind === "demo") && line?.text
+          (line?.kind === "mqtt" || line?.kind === "demo" || line?.kind === "arduino") &&
+          line?.text
       ),
     [mqttAirQuality?.logs]
   );
@@ -332,6 +425,39 @@ function MorePage({
     };
   }, [activeTab]);
 
+  useEffect(() => {
+    if (activeTab !== "voice") return;
+
+    let cancelled = false;
+    setVoiceLoading(true);
+    setVoiceMessage("");
+
+    fetchVoiceClips()
+      .then((clips) => {
+        if (cancelled) return;
+        setVoiceClips(clips);
+        setVoiceLoaded(true);
+        if (clips.length === 0) {
+          setVoiceMessage("폴더에 녹음 파일이 없습니다.");
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setVoiceClips([]);
+        setVoiceLoaded(true);
+        setVoiceMessage(
+          error instanceof Error ? error.message : "녹음 목록을 읽지 못했습니다"
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setVoiceLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
+
   const refreshStt = async () => {
     if (sttBusy) return;
     setSttBusy(true);
@@ -350,12 +476,47 @@ function MorePage({
     [mqttAirQuality]
   );
 
+  const mqttPriority = mqttAirQuality?.mqttPriority !== false;
   const livingDemoId = useMemo(() => {
-    const label = displayWardScentLabel(mqttAirQuality?.label) ?? mqttAirQuality?.label ?? "";
-    const tone = sensorLabelTone(label);
-    if (tone === "lavender") return "odor";
-    return tone;
-  }, [mqttAirQuality]);
+    if (mqttAirQuality?.demoArmed && mqttAirQuality?.demoLabel) {
+      return demoIdFromLabel(mqttAirQuality.demoLabel);
+    }
+    return livingStatus.isDemo ? demoIdFromLabel(mqttAirQuality?.label) : null;
+  }, [mqttAirQuality, livingStatus.isDemo]);
+
+  const changeDemoTiming = (key, raw) => {
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return;
+    setDemoTimingState((prev) => ({ ...prev, [key]: value }));
+    // 키 하나만 보내서, 드래그 중 다른 슬라이더·폴링과 값이 뒤섞이지 않게 한다.
+    void setDemoTiming({ [key]: value })
+      .then((res) => {
+        const saved = res?.timing;
+        if (!saved || typeof saved !== "object") return;
+        setDemoTimingState((prev) => ({
+          ...prev,
+          purifySec: saved.purifySec ?? prev.purifySec,
+          riseSec: saved.riseSec ?? prev.riseSec,
+          fallSec: saved.fallSec ?? prev.fallSec,
+          fallTo: saved.fallTo ?? prev.fallTo,
+          holdSec: saved.holdSec ?? prev.holdSec,
+          detectSec: saved.detectSec ?? prev.detectSec,
+        }));
+      })
+      .catch(() => {});
+  };
+
+  const toggleMqttPriority = async () => {
+    if (priorityBusy) return;
+    setPriorityBusy(true);
+    try {
+      await setMqttPriority(!mqttPriority);
+    } catch {
+      // 다음 폴링 값으로 버튼이 돌아온다
+    } finally {
+      setPriorityBusy(false);
+    }
+  };
 
   /** demoId: fresh · odor · orange · mint — 센서 원래 라벨로는 서버가 바꾼다. */
   const applyLivingDemo = async (demoId) => {
@@ -432,26 +593,6 @@ function MorePage({
     }
   };
 
-  const loadVoiceClips = async () => {
-    if (voiceLoading) return;
-    setVoiceLoading(true);
-    setVoiceMessage("");
-    try {
-      const clips = await fetchVoiceClips();
-      setVoiceClips(clips);
-      setVoiceLoaded(true);
-      if (clips.length === 0) {
-        setVoiceMessage("폴더에 녹음 파일이 없습니다.");
-      }
-    } catch (error) {
-      setVoiceClips([]);
-      setVoiceLoaded(true);
-      setVoiceMessage(error instanceof Error ? error.message : "녹음 목록을 읽지 못했습니다");
-    } finally {
-      setVoiceLoading(false);
-    }
-  };
-
   const playVoice = async (clip) => {
     if (voiceBusyId) return;
     setVoiceBusyId(clip.file);
@@ -506,6 +647,19 @@ function MorePage({
       <div className="more-tab-panel">
         {activeTab === "device" ? (
           <section className="more-air-status-card more-tab-card more-device-card">
+            <button
+              type="button"
+              className={`more-dev-mode${developerMode ? " active" : ""}`}
+              aria-pressed={developerMode}
+              onClick={() => {
+                const next = !developerMode;
+                setDeveloperMode(next);
+                saveDeveloperMode(next);
+              }}
+            >
+              <span>개발자 모드</span>
+              <strong>{developerMode ? "켜짐" : "꺼짐"}</strong>
+            </button>
             <article className={`more-arduino-card ${arduinoConnected ? "is-on" : "is-off"}`}>
               <div className="more-arduino-copy">
                 <div className="more-arduino-icon" aria-hidden="true">
@@ -702,7 +856,7 @@ function MorePage({
             </div>
             <div className="more-control-block">
               <p className="more-section-label">
-                향기{fragranceOn ? "" : " · 꺼짐"}
+                향기{fragranceOn ? (sprayLeft != null ? ` · ${sprayLeft}초 뒤 꺼짐` : "") : " · 꺼짐"}
               </p>
               <div className="more-air-status-grid" role="group" aria-label="향기 개별 전원">
                 {FRAGRANCE_CHANNELS.map((channel) => {
@@ -714,7 +868,7 @@ function MorePage({
                       type="button"
                       className={`more-air-status-btn more-fragrance-btn channel-${channel.id}${selected ? " selected" : ""}`}
                       aria-pressed={selected}
-                      onClick={() => onToggleFragranceChannel?.(channel.id)}
+                      onClick={() => toggleChannelWithTimer(channel.id)}
                     >
                       <span className="more-air-status-btn-icon" aria-hidden="true">
                         <span className="more-fragrance-dot" />
@@ -724,6 +878,27 @@ function MorePage({
                     </button>
                   );
                 })}
+              </div>
+              <div className="more-spray-timer" role="group" aria-label="분무 시간">
+                <span className="more-spray-timer-label">분무 시간</span>
+                {[
+                  { seconds: 0, label: "계속" },
+                  { seconds: 30, label: "30초" },
+                  { seconds: 60, label: "60초" },
+                ].map((option) => (
+                  <button
+                    key={option.seconds}
+                    type="button"
+                    className={`more-spray-timer-btn${sprayTimer === option.seconds ? " selected" : ""}`}
+                    aria-pressed={sprayTimer === option.seconds}
+                    onClick={() => chooseSprayTimer(option.seconds)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+                {sprayLeft != null ? (
+                  <span className="more-spray-timer-left">{sprayLeft}초 뒤 꺼짐</span>
+                ) : null}
               </div>
             </div>
             <div className="more-control-block">
@@ -765,6 +940,8 @@ function MorePage({
           </section>
         ) : null}
 
+        {activeTab === "map" ? <MapSettingsPanel /> : null}
+
         {activeTab === "demo" ? (
           <section className="more-air-status-card more-demo-card more-tab-card">
             <header className="more-air-status-header">
@@ -797,13 +974,23 @@ function MorePage({
                 {livingStatus.sourceLabel}
               </span>
               <strong>
-                {livingStatus.label
-                  ? `${scentLabel(livingStatus.label)}${
+                {(() => {
+                  const demoName = LIVING_DEMO_SCENTS.find((item) => item.id === livingDemoId)?.label;
+                  if (demoName) {
+                    return `${demoName}${
                       livingStatus.confidence != null
                         ? ` ${Math.round(livingStatus.confidence)}%`
                         : ""
-                    }`
-                  : "값 없음"}
+                    }`;
+                  }
+                  return livingStatus.label
+                    ? `${scentLabel(livingStatus.label)}${
+                        livingStatus.confidence != null
+                          ? ` ${Math.round(livingStatus.confidence)}%`
+                          : ""
+                      }`
+                    : "값 없음";
+                })()}
               </strong>
             </div>
             {livingStatus.isDemo && livingStatus.liveLabel ? (
@@ -818,11 +1005,11 @@ function MorePage({
             ) : null}
 
             <div className="more-demo-log" aria-label="MQTT 수신 로그">
-              <div className="more-demo-log-head">수신 로그 · sensor/air_quality</div>
+              <div className="more-demo-log-head">수신 로그 · 와드 판정 · 아두이노</div>
               <div className="more-demo-log-body" ref={logBodyRef}>
                 {mqttLogs.length === 0 ? (
                   <p className="more-demo-log-line kind-sys">
-                    <span>센서 수신 대기 중…</span>
+                    <span>와드 판정 수신 대기 중… (약 10초마다)</span>
                   </p>
                 ) : (
                   mqttLogs.map((line) => (
@@ -838,9 +1025,35 @@ function MorePage({
               </div>
             </div>
 
+            <button
+              type="button"
+              className={`more-mqtt-priority${mqttPriority ? " is-active" : ""}`}
+              aria-pressed={mqttPriority}
+              disabled={priorityBusy}
+              onClick={() => void toggleMqttPriority()}
+            >
+              <strong>MQTT 우선</strong>
+              <span>
+                {priorityBusy
+                  ? "변경 중…"
+                  : mqttPriority
+                    ? "켜짐 · 식초만 우선 감지, 나머지 향은 우선 안 됨"
+                    : "꺼짐 · 시연 값이 화면을 덮음"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="more-timing-open"
+              onClick={() => setTimingOpen(true)}
+            >
+              <strong>시간설정</strong>
+              <span>
+                청정 {demoTiming.purifySec}초 · 유지 {demoTiming.holdSec}초 · 인식 {demoTiming.detectSec}초 · 발향 {demoTiming.riseSec}초 · 하강 {demoTiming.fallSec}초 · 재발향 {demoTiming.fallTo}%
+              </span>
+            </button>
             <div className="more-demo-grid" role="group" aria-label="거실 향 감지 시연">
               {LIVING_DEMO_SCENTS.map((option) => {
-                const selected = livingStatus.isDemo && livingDemoId === option.id;
+                const selected = Boolean(livingDemoId) && livingDemoId === option.id;
                 return (
                   <button
                     key={option.id}
@@ -851,7 +1064,6 @@ function MorePage({
                     onClick={() => applyLivingDemo(option.id)}
                   >
                     <strong>{option.label}</strong>
-                    <span>{option.hint}</span>
                   </button>
                 );
               })}
@@ -864,27 +1076,6 @@ function MorePage({
             >
               {demoBusy ? "처리 중…" : "시연 취소"}
             </button>
-            {foundingDemo ? (
-              <button
-                type="button"
-                className={`more-founding-btn${foundingDemo.armed ? " is-active" : ""}`}
-                aria-pressed={foundingDemo.armed}
-                onClick={foundingDemo.toggle}
-              >
-                <strong>창설시연</strong>
-                <span>
-                  {!foundingDemo.armed
-                    ? "꺼짐 · 눌러서 시작"
-                    : foundingDemo.phase === "purifying"
-                      ? "공기청정 10초"
-                      : foundingDemo.phase === "spraying"
-                        ? `${foundingDemo.sprayLabel ?? ""} 발향 중`
-                        : foundingDemo.phase === "waiting"
-                          ? "완료 · air 대기"
-                          : `scent 20% 이상 대기 (${foundingDemo.percent ?? "-"}%)`}
-                </span>
-              </button>
-            ) : null}
           </section>
         ) : null}
 
@@ -902,15 +1093,9 @@ function MorePage({
                 </p>
               </div>
             </header>
-            <button
-              type="button"
-              className="more-voice-load"
-              onClick={() => void loadVoiceClips()}
-              disabled={voiceLoading}
-            >
-              <RefreshCw size={18} strokeWidth={2.6} />
-              <span>{voiceLoading ? "불러오는 중" : "로드하기"}</span>
-            </button>
+            {voiceLoading && !voiceLoaded ? (
+              <p className="more-voice-message">불러오는 중…</p>
+            ) : null}
             {voiceLoaded ? (
               <div className="more-voice-list" role="group" aria-label="녹음 음성">
                 {voiceClips.map((clip) => {
@@ -932,11 +1117,7 @@ function MorePage({
             ) : null}
             {voiceMessage ? (
               <p className="more-voice-message is-error">{voiceMessage}</p>
-            ) : voiceLoaded ? null : (
-              <p className="more-voice-message">
-                녹음 파일을 폴더에 넣고 로드하기를 누르세요.
-              </p>
-            )}
+            ) : null}
           </section>
         ) : null}
 
@@ -992,6 +1173,69 @@ function MorePage({
           </section>
         ) : null}
       </div>
+
+      {timingOpen ? (
+        <div
+          className="more-power-overlay"
+          role="presentation"
+          onClick={() => setTimingOpen(false)}
+        >
+          <div
+            className="more-timing-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="more-timing-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="more-timing-title">시간 설정</h2>
+            <p>
+              슬라이더를 움직이면 바로 저장됩니다. 지금 오르거나 내려가는 숫자에도
+              그 길이가 반영되고, 청정은 다음에 도착할 때부터 새 시간으로 돕니다.
+            </p>
+            <div className="more-demo-timing">
+              {[
+                ["purifySec", "공기청정", "식초를 없애거나 남아 있는 향을 지울 때 청정기가 켜져 있는 시간입니다.", 5, 60, 1, "초"],
+                ["holdSec", "유지", "청정이 켜진 뒤 이 시간 동안은 숫자를 그대로 두고, 이후부터 내립니다. 0이면 바로 내립니다.", 0, 60, 1, "초"],
+                ["detectSec", "인식", "분무가 켜진 뒤 와드가 향을 잡을 때까지 기다리는 시간입니다. 그동안 숫자는 오르지 않습니다.", 0, 60, 1, "초"],
+                ["riseSec", "발향", "인식이 끝난 뒤 향 퍼센트가 97%까지 오르는 시간입니다.", 5, 60, 1, "초"],
+                ["fallSec", "하강", "97%에서 재발향 기준을 지나 10%까지 내려가는 시간입니다. 다시 출발하는 동안에도 숫자는 계속 내려갑니다.", 20, 200, 1, "초"],
+                ["fallTo", "재발향 %", "향 퍼센트가 이 숫자까지 내려오면 다시 발향하러 출발합니다. 기본은 70%입니다.", 20, 90, 1, "%"],
+              ].map(([key, label, help, min, max, step, unit]) => (
+                <label key={key} className="more-demo-timing-row">
+                  <span>
+                    {label}
+                    <strong>
+                      {demoTiming[key]}
+                      {unit}
+                    </strong>
+                  </span>
+                  <small>
+                    {unit === "%" ? `${min}~${max}%.` : `최대 ${max}초.`} {help}
+                  </small>
+                  <input
+                    className="more-volume-range"
+                    type="range"
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={Math.min(max, Math.max(min, demoTiming[key] ?? min))}
+                    style={{ "--volume-progress": `${((Math.min(max, Math.max(min, demoTiming[key] ?? min)) - min) / (max - min)) * 100}%` }}
+                    onChange={(event) => changeDemoTiming(key, event.target.value)}
+                    aria-label={label}
+                  />
+                </label>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="more-power-dialog-cancel more-timing-close"
+              onClick={() => setTimingOpen(false)}
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {pending ? (
         <div className="more-power-overlay" role="presentation">

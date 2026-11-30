@@ -1,25 +1,29 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 
 import Header from "./components/Header";
-import BottomNav from "./components/BottomNav";
 import EyeScreensaver from "./components/EyeScreensaver";
 
-import HomePage from "./pages/HomePage";
 import ControlPage from "./pages/ControlPage";
 import MovePage from "./pages/MovePage";
 import MorePage from "./pages/MorePage";
 
 import useArduinoControllers from "./hooks/useArduinoControllers";
 import useMqttAirQuality from "./hooks/useMqttAirQuality";
-import useOutdoorEnvironment from "./hooks/useOutdoorEnvironment";
 import useScentMission from "./hooks/useScentMission";
+import useWardScentSync from "./hooks/useWardScentSync";
 import useScentMissionNav from "./hooks/useScentMissionNav";
 import useOdorResponse from "./hooks/useOdorResponse";
-import useFoundingDemo from "./hooks/useFoundingDemo";
-import { persistWardScent } from "./utils/wardStorage";
+import { fetchMoveUi, putMoveUi } from "./services/moveUi";
+import {
+  loadWardScents,
+  loadWards,
+  normalizeWardScents,
+  persistWardScent,
+} from "./utils/wardStorage";
 import { clampTargetPercent, resolveMistScale } from "./utils/fragranceIntensity";
 import { mockRobotData } from "./data/mockData";
-import { scentDisplayName } from "./data/scentRecipes";
+import { dominantScentChannel, scentDisplayName } from "./data/scentRecipes";
+import { putDeviceState } from "./services/fragranceSerial";
 import {
   loadInitialFragranceState,
   saveFragranceSession,
@@ -36,6 +40,38 @@ import {
 } from "./utils/airPurifierStorage";
 
 const SCREENSAVER_IDLE_MS = 45000;
+const LABEL_WARD_IDS = ["room_1", "room1", "ward-home-1", "ward_home_1"];
+
+function publishWardLabel(wardId) {
+  const scents = normalizeWardScents(loadWardScents());
+  const saved =
+    (wardId && scents[wardId] && !scents[wardId].unset && scents[wardId]) ||
+    Object.values(scents).find((item) => item && !item.unset) ||
+    null;
+  if (!saved) {
+    return putMoveUi({ wardScents: scents }).catch(() => {});
+  }
+  const ids = new Set([
+    ...LABEL_WARD_IDS,
+    ...Object.keys(scents),
+    ...loadWards().map((ward) => ward?.id),
+  ]);
+  if (wardId) ids.add(wardId);
+  return fetchMoveUi()
+    .then((state) => {
+      for (const ward of state?.wards || []) {
+        if (ward?.id) ids.add(ward.id);
+      }
+    })
+    .catch(() => {})
+    .then(() => {
+      for (const id of ids) {
+        if (id) scents[id] = saved;
+      }
+      return putMoveUi({ wardScents: scents });
+    })
+    .catch(() => {});
+}
 
 function App() {
   const [activePage, setActivePage] = useState("home");
@@ -162,8 +198,8 @@ function App() {
     savedFragrance.lastDispenseAt
   );
 
+  useWardScentSync();
   const mqttAirQuality = useMqttAirQuality();
-  const outdoorEnvironment = useOutdoorEnvironment();
   const { goToWard, mapMeta } = useScentMissionNav();
   useOdorResponse({
     mqttAirQuality,
@@ -202,8 +238,6 @@ function App() {
   );
 
   const {
-    setExternalControl,
-    sendControlCommands,
     arduinoConnected,
     reconnectArduino,
     isAirSending,
@@ -232,12 +266,6 @@ function App() {
     setFragranceDiffusing,
     setFragranceDispenseComplete,
     mistScale,
-  });
-
-  const foundingDemo = useFoundingDemo({
-    mqttAirQuality,
-    sendControlCommands,
-    setExternalControl,
   });
 
   useEffect(() => {
@@ -288,6 +316,7 @@ function App() {
         if (payload.intensity) patch.level = clampTargetPercent(payload.intensity);
         if (Object.keys(patch).length > 0) {
           persistWardScent(payload.wardId, patch);
+          void publishWardLabel(payload.wardId);
         }
       }
 
@@ -339,6 +368,24 @@ function App() {
     if (!persistOnly) {
       setActivePage("home");
     }
+
+    const blend = typeof payload === "object" ? payload?.blend : null;
+    const channel = dominantScentChannel(blend);
+    if (channel) {
+      const channels = {
+        mint: channel === "mint",
+        lavender: channel === "lavender",
+        orange: channel === "orange",
+      };
+      void putDeviceState({
+        fragranceBlend: {
+          mint: channel === "mint" ? 100 : 0,
+          lavender: channel === "lavender" ? 100 : 0,
+          orange: channel === "orange" ? 100 : 0,
+        },
+        fragranceChannels: channels,
+      }).catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
@@ -369,18 +416,29 @@ function App() {
     switch (activePage) {
       case "home":
         return (
-          <HomePage
+          <MovePage
             data={robotData}
+            mqttAirQuality={mqttAirQuality}
+            airPurifierOn={airPurifierOn}
+            airPurifierMode={airPurifierMode}
+            airPurifierSending={isAirSending}
+            onToggleAirPurifier={toggleAirPurifier}
+            onCycleAirPurifierMode={cycleAirPurifierMode}
             fragranceOn={fragranceOn}
             fragranceDiffusing={fragranceDiffusing}
-            fragranceDispenseComplete={fragranceDispenseComplete}
-            mqttAirQuality={mqttAirQuality}
-            outdoorEnvironment={outdoorEnvironment}
+            fragranceSending={isFragranceSending}
             onStopFragrance={handleStopFragrance}
+            fragranceChannels={fragranceChannels}
+            onToggleFragranceChannel={toggleFragranceChannel}
+            recommendedFragrance={recommendedFragrance}
+            recommendedReason={recommendedReason}
+            fragranceCartridgeRemaining={mockRobotData.fragranceCartridgeRemaining}
+            lastDispenseAt={lastDispenseAt}
+            onApplyFragrance={handleApplyFragrance}
           />
         );
 
-      case "control":
+      case "move":
         return (
           <ControlPage
             data={robotData}
@@ -407,19 +465,6 @@ function App() {
           />
         );
 
-      case "move":
-        return (
-          <MovePage
-            data={robotData}
-            mqttAirQuality={mqttAirQuality}
-            airPurifierOn={airPurifierOn}
-            fragranceOn={fragranceOn}
-            fragranceDiffusing={fragranceDiffusing}
-            fragranceSending={isFragranceSending}
-            onStopFragrance={handleStopFragrance}
-          />
-        );
-
       case "more":
         return (
           <MorePage
@@ -434,23 +479,34 @@ function App() {
             fragranceOn={fragranceOn}
             fragranceChannels={fragranceChannels}
             onToggleFragranceChannel={toggleFragranceChannel}
+            onStopFragrance={stopFragrance}
             mqttAirQuality={mqttAirQuality}
             arduinoConnected={arduinoConnected}
             onReconnectArduino={reconnectArduino}
-            foundingDemo={foundingDemo}
           />
         );
 
       default:
         return (
-          <HomePage
+          <MovePage
             data={robotData}
+            mqttAirQuality={mqttAirQuality}
+            airPurifierOn={airPurifierOn}
+            airPurifierMode={airPurifierMode}
+            airPurifierSending={isAirSending}
+            onToggleAirPurifier={toggleAirPurifier}
+            onCycleAirPurifierMode={cycleAirPurifierMode}
             fragranceOn={fragranceOn}
             fragranceDiffusing={fragranceDiffusing}
-            fragranceDispenseComplete={fragranceDispenseComplete}
-            mqttAirQuality={mqttAirQuality}
-            outdoorEnvironment={outdoorEnvironment}
+            fragranceSending={isFragranceSending}
             onStopFragrance={handleStopFragrance}
+            fragranceChannels={fragranceChannels}
+            onToggleFragranceChannel={toggleFragranceChannel}
+            recommendedFragrance={recommendedFragrance}
+            recommendedReason={recommendedReason}
+            fragranceCartridgeRemaining={mockRobotData.fragranceCartridgeRemaining}
+            lastDispenseAt={lastDispenseAt}
+            onApplyFragrance={handleApplyFragrance}
           />
         );
     }
@@ -458,32 +514,27 @@ function App() {
 
   return (
     <div
-      className={`app${hideBottomNav ? " immersive" : ""}${activePage === "move" ? " map-focus" : ""}`}
+      className={`app${hideBottomNav ? " immersive" : ""}`}
     >
-      {activePage !== "move" && (
-        <Header
-          variant={hideBottomNav ? "ai-consult" : "default"}
-          onAiBack={aiBackHandler}
-          onActivateScreensaver={activateScreensaver}
-          screensaverIdleDisabled={screensaverIdleDisabled}
-          onToggleScreensaverIdle={toggleScreensaverIdle}
-          airPurifierOn={airPurifierOn}
-          fragranceOn={fragranceOn}
-          fragranceDiffusing={fragranceDiffusing}
-          arduinoConnected={arduinoConnected}
-        />
-      )}
+      <Header
+        variant={hideBottomNav ? "ai-consult" : "default"}
+        onAiBack={aiBackHandler}
+        onActivateScreensaver={activateScreensaver}
+        screensaverIdleDisabled={screensaverIdleDisabled}
+        onToggleScreensaverIdle={toggleScreensaverIdle}
+        airPurifierOn={airPurifierOn}
+        fragranceOn={fragranceOn}
+        fragranceDiffusing={fragranceDiffusing}
+        arduinoConnected={arduinoConnected}
+        settingsOpen={activePage === "more"}
+        onOpenSettings={() =>
+          setActivePage((page) => (page === "more" ? "home" : "more"))
+        }
+      />
 
       <main className="screen-content">
         {renderPage()}
       </main>
-
-      {!hideBottomNav && (
-        <BottomNav
-          activePage={activePage}
-          onChangePage={setActivePage}
-        />
-      )}
 
       <EyeScreensaver
         active={screensaverActive}

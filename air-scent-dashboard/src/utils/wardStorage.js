@@ -1,17 +1,16 @@
 import { mockRobotData } from "../data/mockData";
 import { clampTargetPercent } from "./fragranceIntensity";
-import { blendForFragrance, scentDisplayName } from "../data/scentRecipes";
+import { blendForFragrance, scentDisplayName, scentIdFromText } from "../data/scentRecipes";
 
 export const WARDS_STORAGE_KEY = "air-scent-wards";
 export const WARD_SCENTS_STORAGE_KEY = "air-scent-ward-scents";
 export const HOME_SCENT_WARDS_KEY = "air-scent-home-scent-wards";
 export const SELECTED_WARD_ID_KEY = "air-scent-selected-ward";
-export const MAX_HOME_SCENT_WARDS = 2;
-export const MAX_WARDS = 2;
+export const MAX_HOME_SCENT_WARDS = 1;
+export const MAX_WARDS = 1;
 
 export const DEFAULT_WARDS = [
-  { id: "ward-home-1", name: "거실", x: 28, y: 48 },
-  { id: "ward-home-2", name: "주방", x: 72, y: 48 },
+  { id: "ward-home-1", name: "와드", x: 28, y: 48 },
 ];
 
 export const FRAGRANCE_PRESETS = [
@@ -42,18 +41,19 @@ export function defaultWardScent() {
 }
 
 const ROOM_DISPLAY_BY_ID = {
-  room_1: "거실",
-  room1: "거실",
-  ward_home_1: "거실",
+  room_1: "와드",
+  room1: "와드",
+  ward_home_1: "와드",
   room_2: "주방",
   room2: "주방",
   ward_home_2: "주방",
 };
 
 const ROOM_DISPLAY_BY_NAME = {
-  room1: "거실",
-  room_1: "거실",
-  "302호": "거실",
+  room1: "와드",
+  room_1: "와드",
+  "302호": "와드",
+  "거실": "와드",
   room2: "주방",
   room_2: "주방",
   "집2": "주방",
@@ -112,6 +112,40 @@ export function loadWardScents() {
   }
 }
 
+/** 서버·화면이 같은 향으로 비교하도록 향 이름과 세기만 남긴다. */
+export function normalizeWardScents(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [id, item] of Object.entries(raw)) {
+    const wardId = String(id || "").trim();
+    if (!wardId || !item || typeof item !== "object") continue;
+    if (item.unset) {
+      out[wardId] = { unset: true };
+      continue;
+    }
+    const fragrance = scentIdFromText(item.fragrance);
+    if (!fragrance) continue;
+    out[wardId] = {
+      fragrance,
+      level: clampTargetPercent(item.level),
+    };
+  }
+  return out;
+}
+
+export function wardScentsFingerprint(scents) {
+  const normalized = normalizeWardScents(scents);
+  return JSON.stringify(
+    Object.keys(normalized)
+      .sort()
+      .map((id) => [id, normalized[id]])
+  );
+}
+
+export function sameWardScents(a, b) {
+  return wardScentsFingerprint(a) === wardScentsFingerprint(b);
+}
+
 export function saveWardScents(scents) {
   localStorage.setItem(WARD_SCENTS_STORAGE_KEY, JSON.stringify(scents));
   try {
@@ -144,6 +178,18 @@ export function saveSelectedWardId(id) {
     // ignore
   }
   return id;
+}
+
+export function clearWardScent(wardId) {
+  if (!wardId) {
+    return loadWardScents();
+  }
+  const next = {
+    ...loadWardScents(),
+    [wardId]: { unset: true },
+  };
+  saveWardScents(next);
+  return next;
 }
 
 export function persistWardScent(wardId, patch) {
@@ -179,6 +225,22 @@ export function getWardScent(scents, wardId) {
     level: clampTargetPercent(saved.level ?? mockRobotData.fragranceLevel),
     blend: blendForFragrance(fragrance),
   };
+}
+
+/** 핀 오른쪽 이름표. 와드 id가 달라도 저장된 향이 하나면 그 향을 보여 준다. */
+export function wardScentForLabel(scents, wardId) {
+  if (!wardId) return null;
+  const saved = scents?.[wardId];
+  if (saved?.unset) return null;
+  if (saved?.fragrance) return getWardScent(scents, wardId);
+  const entries = Object.entries(scents || {}).filter(
+    ([, item]) => item && typeof item === "object" && !item.unset && item.fragrance
+  );
+  if (entries.length === 1) {
+    return getWardScent({ [wardId]: entries[0][1] }, wardId);
+  }
+  if (!saved) return getWardScent(scents, wardId);
+  return null;
 }
 
 export function summarizeBlend(blend) {

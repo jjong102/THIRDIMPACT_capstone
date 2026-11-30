@@ -80,6 +80,29 @@ export function channelsForFragrance(name) {
   };
 }
 
+const SCENT_CHANNELS = ["mint", "lavender", "orange"];
+
+/** 블렌드가 한 향으로 정해져 있으면 그 채널. 40/35/25 처럼 섞인 값은 null. */
+export function dominantScentChannel(blend) {
+  if (!blend || typeof blend !== "object") return null;
+  let best = null;
+  let bestValue = 0;
+  for (const name of SCENT_CHANNELS) {
+    const value = Number(blend[name]) || 0;
+    if (value > bestValue) {
+      best = name;
+      bestValue = value;
+    }
+  }
+  if (!best || bestValue <= 0) return null;
+  const rest = SCENT_CHANNELS.reduce(
+    (max, name) => (name === best ? max : Math.max(max, Number(blend[name]) || 0)),
+    0,
+  );
+  if (bestValue >= 80 || rest <= 0) return best;
+  return null;
+}
+
 /** 향 ID·화면 이름·한글 이름 → 향 ID. 향이 아니면 null. */
 export function scentIdFromText(name) {
   const text = String(name ?? "").trim().toLowerCase();

@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Volume2,
+  Plus,
 } from "lucide-react";
 
 import { useCurrentTime } from "../hooks/useCurrentTime";
@@ -134,6 +135,7 @@ function AiRecommendPage({
   initialView = "recommend",
   onBack,
   onApplyRecommendation,
+  seedPrompt = "",
 }) {
   const [view, setView] = useState(initialView);
   const [form, setForm] = useState(INITIAL_FORM);
@@ -149,14 +151,16 @@ function AiRecommendPage({
   const formRef = useRef(form);
   const confirmDispenseRef = useRef(null);
   const retryChatRef = useRef(null);
+  const stopListeningRef = useRef(null);
   const { period, timeShort } = useCurrentTime(60000);
-  const { speaking, speak, stop } = useTtsSpeak();
+  const { speaking, speak, stop, retain, release } = useTtsSpeak();
+  const retainTtsRef = useRef(false);
 
   formRef.current = form;
 
   const appendMessage = useCallback((message) => {
     setChatMessages((prev) => [...prev, message]);
-    if (message.role === "ai" && message.text) {
+    if (message.role === "ai" && message.text && !message.silent) {
       speak(message.text);
     }
   }, [speak]);
@@ -164,26 +168,8 @@ function AiRecommendPage({
   const buildContextPayload = useCallback(
     (userForm) => ({
       userInput: userForm,
-      bme688: {
-        airStatus: data.airStatus,
-        airQuality: data.airQuality,
-        pm25: data.pm25,
-        humidity: data.humidity,
-        temperature: data.temperature,
-        gasResistance: data.gasResistance,
-      },
-      mqtt: {
-        label: mqttAirQuality?.label,
-        confidence: mqttAirQuality?.confidence,
-      },
-      timePeriod: period,
-      cartridgeRemaining: fragranceCartridgeRemaining,
-      lastDispenseAt,
-      context: {
-        bme688: { humidity: data.humidity },
-      },
     }),
-    [data, mqttAirQuality, period, fragranceCartridgeRemaining, lastDispenseAt]
+    []
   );
 
   const runValidation = useCallback(
@@ -368,6 +354,8 @@ function AiRecommendPage({
     },
   });
 
+  stopListeningRef.current = stopListening;
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chatMessages, chatStatus, recommendation, validation, listening, processing, speaking]);
@@ -378,6 +366,7 @@ function AiRecommendPage({
       stepTimerRef.current = null;
     }
 
+    stopListeningRef.current?.();
     stop();
 
     const sessionId = chatSessionRef.current + 1;
@@ -407,14 +396,60 @@ function AiRecommendPage({
     }, 400);
   }, [appendMessage, stop, targetWardName]);
 
+  const startFromText = useCallback(
+    (text) => {
+      const spoken = String(text || "").trim();
+      if (!spoken) return;
+
+      if (stepTimerRef.current) {
+        clearTimeout(stepTimerRef.current);
+        stepTimerRef.current = null;
+      }
+
+      stop();
+
+      const sessionId = chatSessionRef.current + 1;
+      chatSessionRef.current = sessionId;
+
+      const nextForm = {
+        ...INITIAL_FORM,
+        needNow: spoken,
+        currentMood: spoken,
+        desiredState: spoken,
+        intensityPreference: parseIntensity(spoken),
+      };
+      setForm(nextForm);
+      formRef.current = nextForm;
+      setChatMessages([{ role: "user", text: spoken }]);
+      setRecommendation(null);
+      setValidation(null);
+      setError(null);
+      setStepIndex(0);
+      setChatStatus("thinking");
+      fetchRecommendation(nextForm);
+    },
+    [fetchRecommendation, stop]
+  );
+
   retryChatRef.current = startChatSession;
+
+  const startChatSessionRef = useRef(startChatSession);
+  const startFromTextRef = useRef(startFromText);
+  startChatSessionRef.current = startChatSession;
+  startFromTextRef.current = startFromText;
 
   useEffect(() => {
     if (view !== "chat") {
       return undefined;
     }
 
-    startChatSession();
+    // 센서·MQTT가 바뀔 때마다 콜백이 새로 생겨도 진행 중인 추천을 취소하지 않는다.
+    const typed = String(seedPrompt || "").trim();
+    if (typed) {
+      startFromTextRef.current(typed);
+    } else {
+      startChatSessionRef.current();
+    }
 
     return () => {
       if (stepTimerRef.current) {
@@ -422,9 +457,11 @@ function AiRecommendPage({
         stepTimerRef.current = null;
       }
       chatSessionRef.current += 1;
-      stop();
+      if (!retainTtsRef.current) {
+        stop();
+      }
     };
-  }, [view, startChatSession, stop]);
+  }, [view, seedPrompt, stop]);
 
   const handleMicClick = async (event) => {
     event.preventDefault();
@@ -445,13 +482,13 @@ function AiRecommendPage({
       return;
     }
 
-    if (!supported) {
-      setError("이 브라우저는 마이크 입력을 지원하지 않아요.");
+    if (!isSecureSpeechContext()) {
+      setError(getSpeechErrorMessage("service-not-allowed"));
       return;
     }
 
-    if (!isSecureSpeechContext()) {
-      setError(getSpeechErrorMessage("service-not-allowed"));
+    if (!supported && !navigator.mediaDevices?.getUserMedia) {
+      setError("이 브라우저는 마이크 입력을 지원하지 않아요.");
       return;
     }
 
@@ -480,6 +517,8 @@ function AiRecommendPage({
     }
 
     setChatStatus("confirming");
+    retainTtsRef.current = true;
+    retain();
 
     try {
       const sessionAtConfirm = chatSessionRef.current;
@@ -499,18 +538,24 @@ function AiRecommendPage({
         wardId: targetWardId,
         wardName: targetWardName,
       };
-      const savedText = targetWardName
-        ? `${scentLabel(scentName)}로 설정해 둘게요. ${targetWardName}에 가서 발향 시작을 눌러 주세요.`
-        : `${scentLabel(scentName)}로 설정해 둘게요. 위치에서 발향 시작을 눌러 주세요.`;
-
-      onApplyRecommendation?.({
+      const depart = await onApplyRecommendation?.({
         ...applyPayload,
         persistOnly: true,
+        goSpray: true,
       });
+      if (depart?.ok === false) {
+        appendMessage({
+          role: "ai",
+          text: depart.reason || "룸으로 출발하지 못했습니다. 정찰을 유지합니다.",
+        });
+        setChatStatus("awaitingConfirm");
+        return;
+      }
 
       appendMessage({
         role: "ai",
-        text: savedText,
+        silent: true,
+        text: `${scentLabel(scentName, "ko")}로 향기가 설정되었습니다. 룸에 가서 발향을 시작합니다.`,
       });
       await wait(3200);
       if (chatSessionRef.current !== sessionAtConfirm) {
@@ -526,6 +571,8 @@ function AiRecommendPage({
 
       setView("recommend");
     } catch (err) {
+      retainTtsRef.current = false;
+      release();
       setError(err.message || "향 설정 저장에 실패했습니다.");
       setChatStatus("awaitingConfirm");
     }
@@ -598,6 +645,17 @@ function AiRecommendPage({
     return (
       <section className="ai-page ai-chat-page">
         <article className="ai-chat-card">
+          <div className="ai-chat-toolbar">
+            <button
+              type="button"
+              className="ai-chat-new"
+              onClick={startChatSession}
+              disabled={chatStatus === "confirming"}
+            >
+              <Plus size={14} strokeWidth={2.6} />
+              새 채팅
+            </button>
+          </div>
           <div className="ai-chat-body">
             <div className="ai-chat-messages">
               {chatMessages.map((message, index) => {
@@ -735,7 +793,9 @@ function AiRecommendPage({
       <article className="ai-recommend-card">
         <div>
           <p className="section-label">추천 향기</p>
-          <p className="ai-small-text">지금 거실에 어울리는</p>
+          <p className="ai-small-text">
+            {targetWardName ? `지금 ${targetWardName}에 어울리는` : "지금 이곳에 어울리는"}
+          </p>
           <h1>{scentLabel(recommendedFragrance)} ✨</h1>
         </div>
 

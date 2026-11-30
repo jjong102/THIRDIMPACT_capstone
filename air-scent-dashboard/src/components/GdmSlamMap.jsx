@@ -1,19 +1,68 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Bot, House } from "lucide-react";
 
-import useGdmRobotPose from "../hooks/useGdmRobotPose";
+import useActiveRobotMap from "../hooks/useActiveRobotMap";
+import useGdmRobotPose, { useGdmMapStamp } from "../hooks/useGdmRobotPose";
 import {
   GDM_FLOORPLAN_URL,
   computeContainLayout,
+  displayYawCss,
   fetchGdmRooms,
   mapPercentToContainer,
   poseToMapPercent,
   roomsToWards,
-  yawToCssDeg,
 } from "../services/gdmMap";
-import { getScentVisual, readingForWard, isKitchenWard } from "../utils/scentVisual";
+import { getScentVisual, readingForWard, isKitchenWard, applyWardJudgment, priorityWardJudgment } from "../utils/scentVisual";
+import useWardJudgment from "../hooks/useWardJudgment";
 import { wardDisplayName } from "../utils/wardStorage";
+import MapZoneOverlay from "./MapZoneOverlay";
 import "../pages/MovePage.css";
+
+function SlamRobotMarker({ mapLayout, mapMeta }) {
+  const { pose } = useGdmRobotPose(true);
+  const live = useMemo(() => {
+    if (!mapLayout) return null;
+    return poseToMapPercent(
+      pose,
+      mapLayout.naturalW,
+      mapLayout.naturalH,
+      mapMeta
+    );
+  }, [pose, mapLayout, mapMeta]);
+
+  if (!live?.live || !mapLayout) return null;
+  const screen = mapPercentToContainer(live.x, live.y, mapLayout);
+  if (!screen) return null;
+
+  const title =
+    live.source === "amcl" || live.source === "initialpose"
+      ? "AMCL 로봇 위치"
+      : "GDM 실시간 로봇 위치";
+
+  return (
+    <div
+      className="slam-robot live"
+      style={{
+        left: `${screen.x}%`,
+        top: `${screen.y}%`,
+      }}
+      title={title}
+    >
+      <span
+        className="slam-robot-heading"
+        style={{
+          transform: `rotate(${displayYawCss(live.yaw ?? 0, mapLayout.rotation)}deg)`,
+        }}
+        aria-hidden="true"
+      >
+        <span className="slam-robot-nose" />
+      </span>
+      <span className="slam-robot-inner">
+        <Bot size={18} strokeWidth={2.4} />
+      </span>
+    </div>
+  );
+}
 
 /**
  * Read-only GDM floorplan with robot pose, room outlines, and ward scent markers.
@@ -35,9 +84,18 @@ function GdmSlamMap({
   const [mapMeta, setMapMeta] = useState(null);
   const [roomPolys, setRoomPolys] = useState([]);
 
-  const { pose: gdmPose, status: gdmStatus } = useGdmRobotPose(true);
+  const mapStamp = useGdmMapStamp();
+  const wardJudgment = useWardJudgment();
+  const robotMap = useActiveRobotMap();
 
   useEffect(() => {
+    if (robotMap.status === "loading") return undefined;
+    if (robotMap.meta) {
+      setMapMeta(robotMap.meta);
+      setRoomPolys([]);
+      return undefined;
+    }
+
     let cancelled = false;
 
     (async () => {
@@ -67,7 +125,12 @@ function GdmSlamMap({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [robotMap.status, robotMap.signature, robotMap.meta]);
+
+  const mapRotation = robotMap.rotation || 0;
+  const mapZoom = robotMap.zoom || 100;
+  const mapCenterX = Number.isFinite(Number(robotMap.centerX)) ? Number(robotMap.centerX) : 50;
+  const mapCenterY = Number.isFinite(Number(robotMap.centerY)) ? Number(robotMap.centerY) : 50;
 
   const updateLayout = useCallback(() => {
     const container = mapRef.current;
@@ -79,12 +142,16 @@ function GdmSlamMap({
         container.clientWidth,
         container.clientHeight,
         img.naturalWidth,
-        img.naturalHeight
+        img.naturalHeight,
+        mapRotation,
+        mapZoom,
+        mapCenterX,
+        mapCenterY,
       )
     );
-  }, []);
+  }, [mapRotation, mapZoom, mapCenterX, mapCenterY]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!mapReady) return undefined;
     updateLayout();
     const container = mapRef.current;
@@ -95,30 +162,15 @@ function GdmSlamMap({
     return () => observer.disconnect();
   }, [mapReady, updateLayout]);
 
-  const liveRobotMap = useMemo(() => {
-    if (!mapLayout) return null;
-    return poseToMapPercent(
-      gdmPose,
-      mapLayout.naturalW,
-      mapLayout.naturalH,
-      mapMeta
-    );
-  }, [gdmPose, mapLayout, mapMeta]);
-
-  const robotMapPos = liveRobotMap?.live ? liveRobotMap : null;
-  const robotScreen = robotMapPos
-    ? mapPercentToContainer(robotMapPos.x, robotMapPos.y, mapLayout)
-    : null;
-
-  const fallbackReading =
-    mqttAirQuality?.hasData || mqttAirQuality?.label
-      ? {
-          label: mqttAirQuality.label,
-          confidence: mqttAirQuality.confidence,
-          isOrange: mqttAirQuality.isOrange,
-          tone: mqttAirQuality.tone,
-        }
-      : null;
+  const fallbackReading = useMemo(() => {
+    if (!(mqttAirQuality?.hasData || mqttAirQuality?.label)) return null;
+    return {
+      label: mqttAirQuality.label,
+      confidence: mqttAirQuality.confidence,
+      isOrange: mqttAirQuality.isOrange,
+      tone: mqttAirQuality.tone,
+    };
+  }, [mqttAirQuality]);
 
   const wardVisuals = useMemo(() => {
     const rooms = mqttAirQuality?.rooms ?? {};
@@ -145,24 +197,33 @@ function GdmSlamMap({
       });
     }
 
-    return map;
-  }, [wards, mqttAirQuality, fallbackReading]);
+    return applyWardJudgment(map, wards, priorityWardJudgment(wardJudgment, mqttAirQuality));
+  }, [wards, mqttAirQuality, fallbackReading, wardJudgment]);
 
   return (
     <div
       ref={mapRef}
       className={`slam-map home-gdm-map ${className}`.trim()}
+      style={{
+        "--map-rotation": `${mapLayout?.rotation ?? mapRotation}deg`,
+        "--map-view-scale": mapLayout?.viewScale ?? mapZoom / 100,
+        "--map-pan-x": `${mapLayout?.panX ?? 0}px`,
+        "--map-pan-y": `${mapLayout?.panY ?? 0}px`,
+      }}
       role="img"
       aria-label="GDM SLAM 지도"
     >
       <div className="slam-map-surface" aria-hidden="true">
         <div className="slam-map-base" />
         <div className="slam-map-grid" />
-        {!mapFailed && (
+        {!mapFailed && robotMap.status !== "loading" && (
           <img
             ref={imgRef}
             className={`slam-map-image ${mapReady ? "ready" : ""}`}
-            src={`${GDM_FLOORPLAN_URL}?t=${gdmStatus.map ?? "map"}`}
+            src={
+              robotMap.imageUrl ??
+              `${GDM_FLOORPLAN_URL}?t=${mapStamp ?? "map"}`
+            }
             alt=""
             draggable={false}
             onLoad={() => {
@@ -182,8 +243,10 @@ function GdmSlamMap({
         >
           <p className="slam-fallback-label">
             {mapFailed
-              ? "GDM floor_plan PNG를 찾을 수 없습니다 (gdm-bridge 확인)"
-              : "GDM 지도 불러오는 중…"}
+              ? robotMap.imageUrl
+                ? "주행 맵을 불러오지 못했습니다"
+                : "GDM floor_plan PNG를 찾을 수 없습니다 (gdm-bridge 확인)"
+              : "지도 불러오는 중…"}
           </p>
         </div>
       </div>
@@ -303,14 +366,14 @@ function GdmSlamMap({
                   className="slam-local-scent"
                   cx={cx}
                   cy={cy}
-                  r={radius}
+                  r={radius * (visual.scale ?? 1)}
                   fill={`url(#home-scent-grad-${ward.id})`}
                 />
                 <circle
                   className="slam-local-scent-core"
                   cx={cx}
                   cy={cy}
-                  r={radius * 0.42}
+                  r={radius * 0.42 * (visual.scale ?? 1)}
                   fill={visual.glow}
                 />
               </g>
@@ -319,34 +382,9 @@ function GdmSlamMap({
         </svg>
       )}
 
-      {robotScreen ? (
-        <div
-          className="slam-robot live"
-          style={{
-            left: `${robotScreen.x}%`,
-            top: `${robotScreen.y}%`,
-          }}
-          title={
-            robotMapPos?.source === "amcl" ||
-            robotMapPos?.source === "initialpose"
-              ? "AMCL 로봇 위치"
-              : "GDM 실시간 로봇 위치"
-          }
-        >
-          <span
-            className="slam-robot-heading"
-            style={{
-              transform: `rotate(${yawToCssDeg(robotMapPos?.yaw ?? 0)}deg)`,
-            }}
-            aria-hidden="true"
-          >
-            <span className="slam-robot-nose" />
-          </span>
-          <span className="slam-robot-inner">
-            <Bot size={18} strokeWidth={2.4} />
-          </span>
-        </div>
-      ) : null}
+      <MapZoneOverlay mapLayout={mapLayout} mapMeta={mapMeta} />
+
+      <SlamRobotMarker mapLayout={mapLayout} mapMeta={mapMeta} />
 
       {wards.map((ward) => {
         const active = ward.id === selectedWardId;
@@ -376,11 +414,28 @@ function GdmSlamMap({
                   ["--aura-glow"]: visual.glow,
                   ["--aura-soft"]: visual.soft,
                   ["--aura-color"]: visual.color,
+                  ["--aura-scale"]: visual.scale ?? 1,
                 }}
                 aria-hidden="true"
               >
                 <span className="slam-ward-aura-ring" />
                 <span className="slam-ward-aura-ring delay" />
+              </div>
+            )}
+            {hasScent && (
+              <div className="slam-scent-burst" aria-hidden="true">
+                {[0, 60, 120, 180, 240, 300].filter((_, i) => i % (visual.burstStep ?? 1) === 0).map((angle, index) => (
+                  <span
+                    key={angle}
+                    className="slam-scent-burst-emoji"
+                    style={{
+                      "--burst-angle": `${angle}deg`,
+                      "--burst-delay": `${index * 0.42}s`,
+                    }}
+                  >
+                    {visual.emoji}
+                  </span>
+                ))}
               </div>
             )}
 
@@ -418,4 +473,4 @@ function GdmSlamMap({
   );
 }
 
-export default GdmSlamMap;
+export default memo(GdmSlamMap);

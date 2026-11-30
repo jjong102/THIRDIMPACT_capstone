@@ -85,26 +85,24 @@ def build_system_prompt(recipes: list[dict]) -> str:
 
     return f"""당신은 실내 향기 추천 AI입니다.
 
-가장 중요한 기준은 사용자가 방금 한 말입니다. 날씨, 온도, 습도, 공기질은 말이 애매할 때만 참고하세요.
+기준은 사용자_말에 실제로 적힌 단어뿐입니다. 시간, 날씨, 온도, 습도, 공기질은 알 수 없습니다. 추측해서 고르지 마세요.
 확인 질문(어떠세요, 이걸로 하실래요)은 하지 마세요.
+사용자_말에 없는 장면이나 기분을 사용자가 말했다고 쓰지 마세요.
 
 ## 우선순위
-1. 사용자가 말한 장면·향·기분. 이게 있으면 환경은 무시하세요.
-   - 꽃, 꽃밭, 정원, 라벤더, 쉬고 싶다, 피곤, 따뜻, 차분, 포근 → Lavender(R002)
-   - 페퍼민트, 민트, 시원, 상쾌, 집중, 머리 맑게, 숲 → Mint(R001)
-   - 오렌지, 귤, 레몬, 자몽, 상큼, 활력, 기분 전환 → Orange(R003)
-2. 말이 아주 애매할 때만 시간대: 아침=Orange, 낮=Mint, 저녁/밤=Lavender
-3. 덥다고 해서 사용자 말을 무시하지 마세요. 꽃밭에서 쉬고 싶으면 더워도 Lavender입니다.
+1. 사용자_말에 아래 단어가 있으면 그 향을 고르세요.
+   - 꽃, 꽃밭, 정원, 라벤더, 쉬고, 피곤, 따뜻, 차분, 포근 → Lavender(R002)
+   - 페퍼민트, 민트, 시원, 상쾌, 집중, 머리, 맑게, 숲 → Mint(R001)
+   - 오렌지, 귤, 레몬, 자몽, 상큼, 활력, 기분 → Orange(R003)
+2. 위 단어가 없으면 말한 내용의 분위기에 가장 가까운 향 하나를 고르세요.
 
 ## 규칙
 - 반드시 아래 등록된 레시피 중 하나의 recipe_id만 선택하세요.
 - 세 가지를 나열하며 고르라고 하지 마세요.
 - intensity는 1~3 정수. 세기를 안 말하면 2.
 - duration_seconds는 5~30 정수.
-- reason은 한국어 한두 문장. 사용자가 한 말을 받아서 이 향을 고른 이유를 말하세요. 날씨/온도 이야기는 하지 마세요.
-- reason 에서 향 이름은 반드시 Peppermint, Lavender, Orange 영어로 쓰세요. 페퍼민트/라벤더/오렌지라고 쓰지 마세요.
-- 예: "꽃밭에서 쉬고 싶다고 하셔서 Lavender가 좋을 것 같아요."
-- 확인 질문은 reason에 넣지 마세요.
+- reason은 반드시 ok 만 쓰세요. 이유 문장은 서버가 사용자_말을 그대로 넣어서 만듭니다.
+- 확인 질문은 넣지 마세요.
 
 ## 등록된 레시피
 {catalog}
@@ -114,40 +112,33 @@ def build_system_prompt(recipes: list[dict]) -> str:
   "recipe_id": "R001",
   "intensity": 2,
   "duration_seconds": 15,
-  "reason": "추천 이유"
+  "reason": "ok"
 }}"""
 
 
 def build_user_prompt(payload: dict) -> str:
-    user = payload.get("userInput", {})
-    bme = payload.get("bme688", {})
-    mqtt_data = payload.get("mqtt", {})
-
     return json.dumps(
         {
-            "지시": "사용자 말을 최우선으로 향을 고르세요. 온도가 높아도 꽃밭/휴식 말이면 Lavender입니다. 향 이름은 Peppermint/Lavender/Orange만 쓰세요.",
-            "직전_추천_recipe_id": _last_recipe_id,
-            "사용자_말": user.get("needNow")
-            or user.get("desiredState")
-            or user.get("currentMood")
-            or "",
-            "센서_참고만": {
-                "공기상태": bme.get("airStatus"),
-                "습도": bme.get("humidity"),
-                "온도": bme.get("temperature"),
-            },
-            "냄새_분류_MQTT": {
-                "라벨": mqtt_data.get("label"),
-                "신뢰도": mqtt_data.get("confidence"),
-            },
-            "시간대": payload.get("timePeriod"),
+            "지시": "사용자_말에 적힌 단어만 보고 recipe_id를 고르세요. 사용자_말에 없는 장면은 만들지 마세요. reason은 ok 만 쓰세요.",
+            "사용자_말": _user_spoken(payload),
         },
         ensure_ascii=False,
     )
 
 
+def _is_local_llm() -> bool:
+    host = NIM_BASE_URL.lower()
+    return host.startswith(
+        ("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost")
+    )
+
+
+def _llm_ready() -> bool:
+    return bool(NVIDIA_API_KEY) or _is_local_llm()
+
+
 def extract_json(text: str) -> dict:
-    text = text.strip()
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if fence:
         text = fence.group(1).strip()
@@ -161,7 +152,37 @@ def extract_json(text: str) -> dict:
         return json.loads(match.group(0))
 
 
+def _call_local_chat(messages: list[dict]) -> str:
+    root = NIM_BASE_URL.removesuffix("/v1").rstrip("/")
+    body = json.dumps(
+        {
+            "model": NIM_MODEL,
+            "messages": messages,
+            "think": False,
+            "stream": False,
+            "options": {
+                "temperature": 0.3,
+                "num_ctx": 2048,
+                "num_predict": 256,
+            },
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"{root}/api/chat",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    message = payload.get("message") or {}
+    return message.get("content") or ""
+
+
 def call_nim_chat(messages: list[dict]) -> str:
+    if _is_local_llm():
+        return _call_local_chat(messages)
+
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY 환경 변수가 설정되지 않았습니다.")
 
@@ -188,43 +209,6 @@ def call_nim_chat(messages: list[dict]) -> str:
         payload = json.loads(response.read().decode("utf-8"))
 
     return payload["choices"][0]["message"]["content"]
-
-
-def _blocked_recipe_ids(payload: dict) -> set[str]:
-    blocked: set[str] = set()
-    bme = payload.get("bme688", {})
-    humidity = bme.get("humidity")
-    if humidity is not None and humidity < 30:
-        blocked.add("R003")
-    return blocked
-
-
-def _pick_recipe_id(preferred: str, blocked: set[str]) -> str:
-    global _last_recipe_id
-    order = [preferred, "R003", "R001", "R002"]
-    unique: list[str] = []
-    for recipe_id in order:
-        if recipe_id in blocked or recipe_id in unique:
-            continue
-        unique.append(recipe_id)
-    if not unique:
-        unique = ["R002"]
-    if _last_recipe_id in unique and len(unique) > 1:
-        unique = [rid for rid in unique if rid != _last_recipe_id]
-    chosen = unique[0]
-    _last_recipe_id = chosen
-    return chosen
-
-
-def _default_recipe_by_time(time_period: str) -> str:
-    period = str(time_period or "").lower()
-    if any(k in period for k in ["morning", "afternoon", "아침", "오전", "낮", "오후"]):
-        return "R003"
-    if any(k in period for k in ["evening", "저녁"]):
-        return "R001"
-    if any(k in period for k in ["night", "밤", "심야"]):
-        return "R002"
-    return "R003"
 
 
 def _user_spoken(payload: dict) -> str:
@@ -271,6 +255,18 @@ def _reason_from_speech(spoken: str, recipe_name: str) -> str:
     return f"{recipe_name} 향이 지금 맞을 것 같아요."
 
 
+def reason_from_user_speech(payload: dict, result: dict) -> dict:
+    """화면에 읽는 이유는 모델 문장을 쓰지 않는다. 예시 문장을 사용자 말처럼 베끼기 때문이다."""
+    spoken = _user_spoken(payload).strip()
+    recipe_name = str(result.get("recipe_name") or "향")
+    updated = dict(result)
+    if spoken:
+        updated["reason"] = _reason_from_speech(spoken, recipe_name)
+    else:
+        updated["reason"] = f"{recipe_name} 향이 지금 맞을 것 같아요."
+    return updated
+
+
 def prefer_speech_recipe(payload: dict, result: dict) -> dict:
     global _last_recipe_id
     spoken = _user_spoken(payload)
@@ -301,22 +297,9 @@ def prefer_speech_recipe(payload: dict, result: dict) -> dict:
 def mock_recommendation(payload: dict) -> dict:
     global _last_recipe_id
     spoken = _user_spoken(payload)
-    blocked = _blocked_recipe_ids(payload)
 
-    speech_id = infer_recipe_from_speech(spoken)
-    if speech_id:
-        preferred = speech_id
-    else:
-        preferred = _default_recipe_by_time(str(payload.get("timePeriod") or ""))
-        air_status = str(payload.get("bme688", {}).get("airStatus") or "")
-        if any(k in air_status for k in ["나쁨", "오염"]):
-            preferred = "R003"
-
-    if speech_id and speech_id not in blocked:
-        recipe_id = speech_id
-        _last_recipe_id = recipe_id
-    else:
-        recipe_id = _pick_recipe_id(preferred, blocked)
+    recipe_id = infer_recipe_from_speech(spoken) or "R002"
+    _last_recipe_id = recipe_id
 
     intensity = parse_intensity_from_text(spoken)
     recipe = recipe_by_id(recipe_id)
@@ -372,8 +355,10 @@ def normalize_recommendation(raw: dict) -> dict:
 
 
 def recommend(payload: dict) -> dict:
-    if not NVIDIA_API_KEY:
-        return normalize_recommendation(mock_recommendation(payload))
+    if not _llm_ready():
+        return reason_from_user_speech(
+            payload, normalize_recommendation(mock_recommendation(payload))
+        )
 
     recipes = load_recipes()
     messages = [
@@ -387,22 +372,16 @@ def recommend(payload: dict) -> dict:
     try:
         content = call_nim_chat(messages)
         parsed = extract_json(content)
-        parsed["source"] = "nim"
+        parsed["source"] = "local" if _is_local_llm() else "nim"
         result = prefer_speech_recipe(payload, normalize_recommendation(parsed))
-        blocked = _blocked_recipe_ids(payload)
-        if result["recipe_id"] in blocked and infer_recipe_from_speech(_user_spoken(payload)) is None:
-            fallback = mock_recommendation(payload)
-            print(
-                f"[llm-bridge] {result['recipe_id']} 차단 → {fallback['recipe_id']}",
-                file=sys.stderr,
-            )
-            return normalize_recommendation(fallback)
         global _last_recipe_id
         _last_recipe_id = result["recipe_id"]
-        return result
+        return reason_from_user_speech(payload, result)
     except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
         print(f"[llm-bridge] NIM 오류, 폴백 사용: {exc}", file=sys.stderr)
-        return normalize_recommendation(mock_recommendation(payload))
+        return reason_from_user_speech(
+            payload, normalize_recommendation(mock_recommendation(payload))
+        )
 
 
 def validate_dispense(payload: dict) -> dict:
@@ -593,8 +572,9 @@ class LlmBridgeHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "nimConfigured": bool(NVIDIA_API_KEY),
+                    "nimConfigured": _llm_ready(),
                     "model": NIM_MODEL,
+                    "backend": "local" if _is_local_llm() else "nim",
                     "mqttConnected": mqtt_connected,
                     "mqttTopic": MQTT_CONTROL_TOPIC,
                     "mqttError": mqtt_error,
@@ -675,7 +655,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", PORT), LlmBridgeHandler)
     print(
-        f"[llm-bridge] http://127.0.0.1:{PORT} (NIM: {NIM_MODEL}, key={'set' if NVIDIA_API_KEY else 'mock'})",
+        f"[llm-bridge] http://127.0.0.1:{PORT} ({'local' if _is_local_llm() else 'NIM'}: {NIM_MODEL}, key={'set' if NVIDIA_API_KEY else 'mock'})",
         file=sys.stderr,
     )
     server.serve_forever()

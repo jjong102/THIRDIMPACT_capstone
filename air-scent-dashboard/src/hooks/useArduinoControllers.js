@@ -14,7 +14,7 @@ import {
   getModeStepsToTarget,
   AIR_PURIFIER_MODE_COMMAND,
 } from "../utils/airPurifierCommand";
-import { buildFragranceCommand, buildMistDigits } from "../utils/fragranceCommand";
+import { buildFragranceCommand } from "../utils/fragranceCommand";
 import { clampTargetPercent } from "../utils/fragranceIntensity";
 
 const HEALTH_POLL_MS = 10000;
@@ -78,9 +78,19 @@ function normalizeSharedState(raw) {
   };
 }
 
+/** 보낸 줄 중 마지막 분무 명령. 없으면 fallback (청정기 명령이 분무 기록을 덮지 않게). */
+function lastMistLine(lines, fallback) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (String(lines[i]).startsWith("MIST ")) return String(lines[i]);
+  }
+  return fallback;
+}
+
 function applyFanStatusFromReplies(replies, setAirPurifierOn, setAirPurifierMode) {
   for (const line of replies) {
     const text = String(line);
+    // `입력값: [FAN OFF]` 는 받은 명령을 되읽은 줄이지 결과가 아니다
+    if (text.startsWith("입력값")) continue;
 
     if (text.includes("FAN OFF") && !text.includes("이미")) {
       setAirPurifierOn(false);
@@ -144,7 +154,7 @@ export default function useArduinoControllers({
     mistScale,
   });
   const commandQueueRef = useRef(Promise.resolve());
-  /** 창설시연 등 시퀀스가 직접 제어하는 동안 자동 전송(ON000 등)을 막는다. */
+  /** 창설시연 등 시퀀스가 직접 제어하는 동안 자동 전송(FAN·MIST 명령)을 막는다. */
   const externalControlRef = useRef(false);
   const [arduinoConnected, setArduinoConnected] = useState(false);
   const [hydrated, setHydrated] = useState(false);
@@ -295,7 +305,7 @@ export default function useArduinoControllers({
         );
         setArduinoConnected(Boolean(result.connected));
         if (result.connected) {
-          lastFragranceSentRef.current = String(lines[lines.length - 1] ?? "");
+          lastFragranceSentRef.current = lastMistLine(lines, lastFragranceSentRef.current);
         } else {
           lastFragranceSentRef.current = "";
         }
@@ -328,8 +338,31 @@ export default function useArduinoControllers({
   }, [rememberRev, setAirPurifierOn, setAirPurifierMode, snapshotState]);
 
   useEffect(() => {
+    const live = fragranceStateRef.current;
     if (applyingRemoteRef.current) {
       applyingRemoteRef.current = false;
+      prevFragranceRef.current = {
+        fragranceOn: live.fragranceOn,
+        fragranceChannels: live.fragranceChannels,
+        fragranceLevel: live.fragranceLevel,
+        fragranceBlend: live.fragranceBlend,
+      };
+      return undefined;
+    }
+
+    const prev = prevFragranceRef.current;
+    const powerChanged = prev.fragranceOn !== fragranceOn;
+    const channelsChanged = !sameChannels(prev.fragranceChannels, fragranceChannels);
+    const blendChanged = !sameBlend(prev.fragranceBlend, fragranceBlend);
+    prevFragranceRef.current = {
+      fragranceOn,
+      fragranceChannels,
+      fragranceLevel,
+      fragranceBlend,
+    };
+
+    // 향 퍼센트가 오르내리는 것만으로 직전 분무 명령을 다시 보내지 않는다.
+    if (!powerChanged && !channelsChanged && !blendChanged) {
       return undefined;
     }
 
@@ -337,33 +370,20 @@ export default function useArduinoControllers({
       fragranceOn,
       fragranceBlend,
       fragranceChannels,
-      mistScale,
+      mistScale: 1,
       airPurifierOn: airStatusRef.current.on,
     });
-    const prev = prevFragranceRef.current;
-    prevFragranceRef.current = {
-      fragranceOn,
-      fragranceChannels,
-      fragranceLevel,
-      fragranceBlend,
-      mistScale,
-    };
 
     if (
       externalControlRef.current ||
       !command ||
+      command === "MIST OFF" ||
       command === lastFragranceSentRef.current
     ) {
       return undefined;
     }
 
-    const blendOnly =
-      prev.fragranceOn === fragranceOn &&
-      prev.fragranceLevel === fragranceLevel &&
-      prev.mistScale === mistScale &&
-      sameChannels(prev.fragranceChannels, fragranceChannels) &&
-      !sameBlend(prev.fragranceBlend, fragranceBlend);
-    const delay = blendOnly ? BLEND_SEND_DELAY_MS : 0;
+    const delay = blendChanged && !powerChanged && !channelsChanged ? BLEND_SEND_DELAY_MS : 0;
 
     const timer = setTimeout(() => {
       lastFragranceSentRef.current = command;
@@ -376,7 +396,6 @@ export default function useArduinoControllers({
     fragranceChannels,
     fragranceLevel,
     fragranceBlend,
-    mistScale,
     enqueueCommands,
   ]);
 
@@ -472,46 +491,20 @@ export default function useArduinoControllers({
 
     syncedOnConnectRef.current = true;
     const { on } = airStatusRef.current;
-    const { fragranceOn: mistOn, fragranceChannels: channels, fragranceBlend: blend } =
-      fragranceStateRef.current;
-    const mistDigits = buildMistDigits({
-      fragranceOn: mistOn,
-      fragranceChannels: channels,
-      fragranceBlend: blend,
-      mistScale: mistScaleRef.current,
-    });
-    const commands = [
-      on
-        ? mistDigits === "000"
-          ? buildAirOnCommand()
-          : `ON${mistDigits}`
-        : buildAirOffCommand(mistDigits),
-    ];
-    enqueueCommands(commands, "air");
+    // 연결될 때 화면에 남아 있는 예전 채널로 분무를 다시 켜지 않는다.
+    enqueueCommands([on ? buildAirOnCommand() : buildAirOffCommand()], "air");
   }, [arduinoConnected, hydrated, enqueueCommands]);
 
   const toggleAirPurifier = useCallback(() => {
     const next = !airStatusRef.current.on;
-    const { fragranceOn: mistOn, fragranceChannels: channels, fragranceBlend: blend } =
-      fragranceStateRef.current;
-    const mistDigits = buildMistDigits({
-      fragranceOn: mistOn,
-      fragranceChannels: channels,
-      fragranceBlend: blend,
-      mistScale: mistScaleRef.current,
-    });
-    const command = next
-      ? mistDigits === "000"
-        ? buildAirOnCommand()
-        : `ON${mistDigits}`
-      : buildAirOffCommand(mistDigits);
+    // 청정기만 바꾼다. 분무는 건드리지 않는다.
+    const command = next ? buildAirOnCommand() : buildAirOffCommand();
 
     airStatusRef.current = {
       ...airStatusRef.current,
       on: next,
     };
     setAirPurifierOn(next);
-    lastFragranceSentRef.current = command;
     enqueueCommands([command], "air", { airPurifierOn: next });
   }, [enqueueCommands, setAirPurifierOn]);
 
@@ -529,15 +522,7 @@ export default function useArduinoControllers({
       const { on, mode } = airStatusRef.current;
       const commands = [];
       if (!on) {
-        const { fragranceOn: mistOn, fragranceChannels: channels, fragranceBlend: blend } =
-          fragranceStateRef.current;
-        const mistDigits = buildMistDigits({
-          fragranceOn: mistOn,
-          fragranceChannels: channels,
-          fragranceBlend: blend,
-          mistScale: mistScaleRef.current,
-        });
-        commands.push(mistDigits === "000" ? buildAirOnCommand() : `ON${mistDigits}`);
+        commands.push(buildAirOnCommand());
       }
       for (let i = 0; i < getModeStepsToTarget(mode, target); i++) {
         commands.push(AIR_PURIFIER_MODE_COMMAND);
@@ -671,7 +656,7 @@ export default function useArduinoControllers({
         setAirPurifierOn(stateOverrides.airPurifierOn);
       }
       const lines = (commands ?? []).filter(Boolean);
-      lastFragranceSentRef.current = String(lines[lines.length - 1] ?? "");
+      lastFragranceSentRef.current = lastMistLine(lines, lastFragranceSentRef.current);
       if (lines.length === 0) {
         return Promise.resolve(null);
       }
